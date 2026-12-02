@@ -1,0 +1,11 @@
+tools/
+server/.env
+server/DEMO_ACCOUNTS.txt
+**/__pycache__/
+.venv/
+android/keystore/
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+*.log
