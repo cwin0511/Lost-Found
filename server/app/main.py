@@ -1,12 +1,14 @@
+import asyncio
 from contextlib import asynccontextmanager
 import ipaddress
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.api import auth, files, items, locations, pair, worker
+from app.api import app_info, auth, claims, files, items, locations, lost_reports, notifications, pair, search, worker
 from app.config import get_settings
 from app.db import init_db
+from app.ws import hub
 
 
 def get_client_ip(request: Request) -> str:
@@ -30,6 +32,7 @@ def _ip_in_cidrs(ip_str: str, cidrs: list[str]) -> bool:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    hub.set_loop(asyncio.get_running_loop())
     yield
 
 
@@ -68,6 +71,11 @@ def create_app() -> FastAPI:
     app.include_router(items.router)
     app.include_router(files.router)
     app.include_router(locations.router)
+    app.include_router(search.router)
+    app.include_router(claims.router)
+    app.include_router(lost_reports.router)
+    app.include_router(notifications.router)
+    app.include_router(app_info.router)
     app.include_router(worker.router)
     app.include_router(pair.router)
     return app

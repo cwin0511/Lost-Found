@@ -11,6 +11,16 @@ from PIL import Image
 from app.config import get_settings
 
 _SESSION_CACHE: dict[str, Any] = {}
+_OCR_ENGINE: Any | None = None
+
+
+def get_ocr_engine() -> Any:
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        from rapidocr_onnxruntime import RapidOCR
+
+        _OCR_ENGINE = RapidOCR()
+    return _OCR_ENGINE
 
 
 def ensure_u2net_home() -> Path:
@@ -196,28 +206,37 @@ def make_edge_extended_texture_image(
 
 
 def blur_sensitive_image(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """針對敏感物件偵測高對比文字／條碼區塊並進行高斯模糊，避免個資外洩。"""
+    """針對敏感物件偵測 OCR 文字方塊與高對比條碼區塊並進行強力高斯模糊，避免個資外洩。"""
     fg = (mask >= 128).astype(np.uint8)
     if fg.sum() == 0:
         return rgb.copy()
 
+    text_mask = np.zeros(rgb.shape[:2], dtype=np.uint8)
+    try:
+        ocr = get_ocr_engine()
+        res, _ = ocr(rgb)
+        if res:
+            for item in res:
+                box = np.asarray(item[0], dtype=np.int32)
+                cv2.fillPoly(text_mask, [box], 255)
+    except Exception:
+        pass
+
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    # Detect high-frequency text edges within foreground
     grad_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     grad_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     mag = np.hypot(grad_x, grad_y)
     high_freq = ((mag > 45.0) & (fg > 0)).astype(np.uint8) * 255
 
-    k_rect = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 9))
-    text_regions = cv2.dilate(high_freq, k_rect)
-    # Fallback: if text detector finds little inside sensitive item, blur central 60% of foreground
+    k_rect = cv2.getStructuringElement(cv2.MORPH_RECT, (29, 13))
+    text_regions = cv2.dilate(cv2.bitwise_or(text_mask, high_freq), k_rect)
     if int((text_regions > 0).sum()) < int(fg.sum() * 0.05):
         ys, xs = np.where(fg > 0)
         y0, y1 = int(np.percentile(ys, 20)), int(np.percentile(ys, 80))
         x0, x1 = int(np.percentile(xs, 20)), int(np.percentile(xs, 80))
         text_regions[y0:y1, x0:x1] = 255
 
-    blurred = cv2.GaussianBlur(rgb, (35, 35), sigmaX=12)
+    blurred = cv2.GaussianBlur(rgb, (51, 51), sigmaX=18)
     out = rgb.copy()
     apply_mask = (text_regions > 0) & (fg > 0)
     out[apply_mask] = blurred[apply_mask]

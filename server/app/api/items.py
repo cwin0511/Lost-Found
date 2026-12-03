@@ -63,6 +63,7 @@ def _serialize_item(item: Item, is_admin: bool) -> dict[str, Any]:
         data["created_by"] = item.created_by
         data["caption"] = item.caption
         data["brand_text"] = item.brand_text
+        data["claim_hint"] = item.claim_hint
         data["retake_guides"] = item.retake_guides
         data["metrics_json"] = item.metrics_json
     else:

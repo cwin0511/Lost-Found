@@ -6,12 +6,17 @@ from pathlib import Path
 import time
 
 import httpx
+import numpy as np
+from PIL import Image
 from sqlmodel import Session, select
 
 from app.config import get_settings
 from app.db import get_engine
 from app.models import Item, ItemFrame
+from app.search.embeddings import get_embedder
+from app.worker.features import _crop_foreground_on_neutral, extract_item_features
 from app.worker.recon import reconstruct_item
+from app.worker.segment import blur_sensitive_image, segment_image
 
 
 def _collect_item_inputs(item_id: str) -> tuple[bool, list[Path], dict[str, dict]]:
@@ -71,18 +76,56 @@ def process_one_job(client: httpx.Client, worker_id: str) -> bool:
             frame_poses=poses,
             progress_cb=_cb,
         )
+        updates: dict = {
+            "status": res.status,
+            "render_mode": res.render_mode,
+            "quality_score": res.quality_score,
+            "dims_cm": res.dims_cm,
+            "retake_guides": res.retake_guides,
+            "metrics_json": res.metrics_json,
+        }
+        embeddings_payload: list[dict] = []
+        if res.status in {"available", "needs_retake"} and paths:
+            _cb("features_ai", 97)
+            feat = extract_item_features(paths, is_sensitive_hint=is_sensitive)
+            for fk in (
+                "category",
+                "subcategory",
+                "colors",
+                "material",
+                "brand_text",
+                "has_logo",
+                "has_charm",
+                "ocr_text",
+                "tags",
+                "is_sensitive",
+                "caption",
+                "claim_hint",
+            ):
+                if fk in feat:
+                    updates[fk] = feat[fk]
+
+            idxs = np.linspace(0, len(paths) - 1, min(8, len(paths)), dtype=int)
+            crops: list[Image.Image] = []
+            for i in idxs:
+                p = paths[int(i)]
+                rgb, m = segment_image(p)
+                if updates.get("is_sensitive"):
+                    rgb = blur_sensitive_image(rgb, m)
+                crops.append(_crop_foreground_on_neutral(rgb, m, size=224))
+            vecs = get_embedder().encode_images(crops)
+            for vi, v in enumerate(vecs):
+                embeddings_payload.append({"kind": f"view_{vi}", "vec": v.tolist()})
+            mean_v = vecs.mean(axis=0)
+            mean_v /= float(np.linalg.norm(mean_v)) + 1e-8
+            embeddings_payload.append({"kind": "mean", "vec": mean_v.tolist()})
+
         client.post(
             f"/api/worker/jobs/{job_id}/result",
             json={
                 "status": "done",
-                "item_updates": {
-                    "status": res.status,
-                    "render_mode": res.render_mode,
-                    "quality_score": res.quality_score,
-                    "dims_cm": res.dims_cm,
-                    "retake_guides": res.retake_guides,
-                    "metrics_json": res.metrics_json,
-                },
+                "item_updates": updates,
+                "embeddings": embeddings_payload,
             },
         ).raise_for_status()
     except Exception as exc:

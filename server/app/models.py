@@ -52,6 +52,7 @@ class Item(SQLModel, table=True):
     tags: list[str] = Field(default_factory=list, sa_column=Column(JSON))
     dims_cm: dict[str, float] | None = Field(default=None, sa_column=Column(JSON))
     is_sensitive: bool = Field(default=False)
+    claim_hint: str | None = Field(default=None)
     quality_score: float | None = Field(default=None)
     render_mode: str | None = Field(default=None)  # mesh | photo
     retake_count: int = Field(default=0)
@@ -101,11 +102,35 @@ class LostReport(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="user.id", index=True)
     description: str
+    category: str | None = Field(default=None)
+    colors: list[str] = Field(default_factory=list, sa_column=Column(JSON))
+    image_vec_blob: bytes | None = Field(default=None)
+    matched_item_ids: list[str] = Field(default_factory=list, sa_column=Column(JSON))
     time_from: datetime | None = Field(default=None)
     time_to: datetime | None = Field(default=None)
     location_id: int | None = Field(default=None, foreign_key="location.id")
     status: str = Field(default="open")
     created_at: datetime = Field(default_factory=utcnow)
+
+
+class ItemEmbedding(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    item_id: str = Field(foreign_key="item.id", index=True)
+    kind: str = Field(default="mean")  # "mean" or "view_0", "view_1", ...
+    dim: int = Field(default=512)
+    vec_blob: bytes
+
+
+class SearchSession(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid4()), primary_key=True)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    query_text: str | None = Field(default=None)
+    filters_json: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
+    scores_json: dict[str, float] = Field(default_factory=dict, sa_column=Column(JSON))
+    asked_attrs: list[str] = Field(default_factory=list, sa_column=Column(JSON))
+    history_json: list[dict[str, Any]] = Field(default_factory=list, sa_column=Column(JSON))
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
 
 
 class Notification(SQLModel, table=True):

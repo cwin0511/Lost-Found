@@ -41,6 +41,10 @@ class Settings(BaseSettings):
         return self.DATA_DIR / "certs"
 
     @property
+    def hf_home(self) -> Path:
+        return self.DATA_DIR / "models" / "hf"
+
+    @property
     def admin_cidrs(self) -> list[str]:
         return [c.strip() for c in self.ADMIN_ALLOWED_CIDRS.split(",") if c.strip()]
 

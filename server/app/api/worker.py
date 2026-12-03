@@ -2,12 +2,16 @@ import secrets
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+import numpy as np
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from app.config import get_settings
-from app.db import get_session
-from app.models import Item, Job, utcnow
+from app.db import get_session, upsert_item_fts
+from app.models import Item, ItemEmbedding, Job, Location, utcnow
+from app.search.embeddings import vec_to_blob
+from app.search.matching import match_item_to_lost_reports
+from app.ws import notify_all_admins
 
 router = APIRouter(prefix="/api/worker", tags=["worker"])
 
@@ -25,6 +29,7 @@ ALLOWED_ITEM_UPDATE_FIELDS = {
     "tags",
     "dims_cm",
     "is_sensitive",
+    "claim_hint",
     "quality_score",
     "render_mode",
     "retake_count",
@@ -60,6 +65,7 @@ class ResultRequest(BaseModel):
     status: str  # done | failed
     error: str | None = None
     item_updates: dict[str, Any] = Field(default_factory=dict)
+    embeddings: list[dict[str, Any]] = Field(default_factory=list)
 
 
 @router.post("/jobs/next")
@@ -137,5 +143,50 @@ def submit_job_result(
         item.updated_at = utcnow()
         db.add(item)
 
-    db.commit()
+        if body.embeddings:
+            old_embs = db.exec(select(ItemEmbedding).where(ItemEmbedding.item_id == item.id)).all()
+            for row in old_embs:
+                db.delete(row)
+            for emb in body.embeddings:
+                vec = np.asarray(emb.get("vec") or [], dtype=np.float32)
+                if len(vec) > 0:
+                    db.add(
+                        ItemEmbedding(
+                            item_id=item.id,
+                            kind=str(emb.get("kind") or "mean"),
+                            dim=int(len(vec)),
+                            vec_blob=vec_to_blob(vec),
+                        )
+                    )
+
+        loc_name = ""
+        if item.location_id is not None:
+            loc = db.get(Location, item.location_id)
+            if loc is not None:
+                loc_name = loc.name
+        db.commit()
+        db.refresh(item)
+        upsert_item_fts(db, item, loc_name)
+        db.commit()
+
+        label = item.subcategory or item.category or "拾獲物品"
+        if item.status == "available":
+            notify_all_admins(
+                db,
+                "item_ready",
+                "物品 3D 模型已完成上架",
+                f"「{label}」已通過品質門檻並完成特徵分析。",
+                {"item_id": item.id},
+            )
+            match_item_to_lost_reports(db, item)
+        elif item.status == "needs_retake":
+            notify_all_admins(
+                db,
+                "retake_needed",
+                "物品需補拍特定角度",
+                f"「{label}」部分視角未達清晰度門檻，請檢視補拍導引。",
+                {"item_id": item.id, "retake_guides": item.retake_guides},
+            )
+    else:
+        db.commit()
     return {"ok": True}

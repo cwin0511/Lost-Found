@@ -23,6 +23,12 @@ dependencies = [
     "trimesh>=4.5.0",
     "pymeshlab>=2023.12",
     "moderngl>=5.10.0",
+    "google-genai>=3.7.0",
+    "transformers>=5.25.1",
+    "torch>=2.15.0",
+    "opencc-python-reimplemented>=0.1.7",
+    "rapidocr-onnxruntime>=1.4.4",
+    "scikit-learn>=1.9.1",
 ]
 
 [dependency-groups]
@@ -30,6 +36,9 @@ dev = [
     "pytest>=8.3.0",
     "httpx>=0.27.0",
 ]
+
+[tool.uv]
+exclude-dependencies = ["onnxruntime", "opencv-python"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
