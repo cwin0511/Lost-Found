@@ -30,7 +30,7 @@ def get_latest_apk():
     apk_file = settings.DATA_DIR / "apk" / "lostfound-release.apk"
     if ver_file.is_file():
         try:
-            data = json.loads(ver_file.read_text(encoding="utf-8"))
+            data = json.loads(ver_file.read_text(encoding="utf-8-sig"))
             data["has_apk"] = apk_file.is_file()
             return data
         except Exception:

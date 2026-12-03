@@ -1,0 +1,2 @@
+-keep class tw.lostfound.shiguang.core.network.dto.** { *; }
+-dontwarn com.google.ar.core.**

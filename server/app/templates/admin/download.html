@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>下載 拾光 Lost&amp;Found Android App</title>
+  <style>
+    body { font-family:"Microsoft JhengHei",system-ui,sans-serif; background:#f8fafc; color:#0f172a; margin:0; padding:24px; }
+    .box { max-width:520px; margin:24px auto; background:#fff; padding:26px; border-radius:16px; box-shadow:0 4px 20px rgba(15,23,42,.08); }
+    .btn { display:block; text-align:center; background:#0f766e; color:#fff; padding:14px; border-radius:10px; text-decoration:none; font-weight:700; margin:16px 0; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1 style="margin-top:0;color:#0f766e;">拾光 Lost&amp;Found Android App</h1>
+    {% if has_apk %}
+      <p>版本：<strong>v{{ info.get('version_name','1.0.0') }}</strong>（{{ apk_mb }} MB）</p>
+      <p>{{ info.get('notes','') }}</p>
+      <a class="btn" href="/download/apk">立即下載 APK 安裝檔</a>
+    {% else %}
+      <p style="color:#dc2626;">尚未發佈 APK，請管理員先至後台「APK 發佈」頁面或執行建置腳本。</p>
+    {% endif %}
+    <h3>OnePlus / ColorOS 16 安裝與推播提示</h3>
+    <ol>
+      <li>下載後允許瀏覽器「安裝未知應用程式」完成安裝。</li>
+      <li>首次開啟 App 時請掃描 <a href="/pair">/pair</a> 的配對 QR Code。</li>
+      <li>於「設定 → 電池」允許本 App 背景執行與自啟動，確保即時收到失物比對推播。</li>
+    </ol>
+  </div>
+</body>
+</html>

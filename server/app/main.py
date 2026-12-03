@@ -1,13 +1,17 @@
-import asyncio
 from contextlib import asynccontextmanager
 import ipaddress
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from sqlmodel import Session
 
+from app.admin.router import router as admin_router
 from app.api import app_info, auth, claims, files, items, locations, lost_reports, notifications, pair, search, worker
 from app.config import get_settings
-from app.db import init_db
+from app.db import get_engine, init_db
+from app.retention import run_retention_sweep
 from app.ws import hub
 
 
@@ -29,11 +33,33 @@ def _ip_in_cidrs(ip_str: str, cidrs: list[str]) -> bool:
     return False
 
 
+import asyncio
+
+
+async def _daily_retention_loop() -> None:
+    while True:
+        await asyncio.sleep(24 * 3600)
+        try:
+            with Session(get_engine()) as db:
+                run_retention_sweep(db)
+        except Exception:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
     hub.set_loop(asyncio.get_running_loop())
-    yield
+    try:
+        with Session(get_engine()) as db:
+            run_retention_sweep(db)
+    except Exception:
+        pass
+    task = asyncio.create_task(_daily_retention_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
 
 
 def create_app() -> FastAPI:
@@ -42,7 +68,7 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def admin_ip_and_security_headers(request: Request, call_next):
         path = request.url.path
-        if path.startswith("/admin") or path.startswith("/pair"):
+        if path.startswith("/admin") or path.startswith("/pair") or path.startswith("/download"):
             settings = get_settings()
             client_ip = get_client_ip(request)
             if not _ip_in_cidrs(client_ip, settings.admin_cidrs):
@@ -67,6 +93,11 @@ def create_app() -> FastAPI:
     def health():
         return {"ok": True, "version": "0.1.0"}
 
+    static_dir = Path(__file__).resolve().parent / "static"
+    static_dir.mkdir(parents=True, exist_ok=True)
+    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+    app.include_router(admin_router)
     app.include_router(auth.router)
     app.include_router(items.router)
     app.include_router(files.router)

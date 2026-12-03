@@ -1,0 +1,20 @@
+{% extends "admin/base.html" %}
+{% block content %}
+<h2>遺失登記與自動比對紀錄</h2>
+<table>
+  <thead><tr><th>ID</th><th>失主</th><th>描述</th><th>分類／顏色</th><th>地點</th><th>自動比對命中物品</th><th>狀態</th></tr></thead>
+  <tbody>
+  {% for rep in reports %}
+    <tr>
+      <td>#{{ rep.id }}</td>
+      <td>{{ users[rep.user_id].display_name if rep.user_id in users else rep.user_id }}</td>
+      <td>{{ rep.description }}</td>
+      <td>{{ rep.category or '-' }} / {{ (rep.colors or [])|join('、') }}</td>
+      <td>{{ locs.get(rep.location_id, '-') if rep.location_id else '-' }}</td>
+      <td>{% for iid in (rep.matched_item_ids or []) %}<a href="/admin/items/{{ iid }}">{{ iid[:8] }}</a> {% endfor %}</td>
+      <td><span class="badge">{{ rep.status }}</span></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

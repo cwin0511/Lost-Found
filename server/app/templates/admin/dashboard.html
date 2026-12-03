@@ -1,0 +1,24 @@
+{% extends "admin/base.html" %}
+{% block content %}
+<h2>系統總覽儀表板</h2>
+<div class="cards">
+  <div class="card"><div>物品總數</div><div class="kpi">{{ stats.total }}</div></div>
+  <div class="card"><div>待認領上架</div><div class="kpi">{{ stats.available }}</div></div>
+  <div class="card"><div>3D 處理中</div><div class="kpi">{{ stats.processing }}</div></div>
+  <div class="card"><div>待補拍角度</div><div class="kpi">{{ stats.needs_retake }}</div></div>
+  <div class="card"><div>待審認領申請</div><div class="kpi">{{ stats.claim_pending }}</div></div>
+  <div class="card"><div>未結案遺失登記</div><div class="kpi">{{ stats.open_reports }}</div></div>
+  <div class="card"><div>逾期已下架（>6月）</div><div class="kpi">{{ stats.expired }}</div></div>
+</div>
+
+{% if expiring_soon %}
+<div class="card" style="border-left:4px solid var(--amber);">
+  <h3 style="margin-top:0;">將於 7 天內屆滿 6 個月保管期限</h3>
+  <ul>
+    {% for it in expiring_soon %}
+    <li><a href="/admin/items/{{ it.id }}">{{ it.subcategory or it.category or it.id }}</a>（拾獲：{{ it.found_at }}，櫃號：{{ it.storage_slot or '未填' }}）</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+{% endblock %}

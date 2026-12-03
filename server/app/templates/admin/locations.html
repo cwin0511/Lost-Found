@@ -1,0 +1,28 @@
+{% extends "admin/base.html" %}
+{% block content %}
+<h2>三層地點樹管理</h2>
+<div class="card" style="margin-bottom:18px;">
+  <form method="post" action="/admin/locations" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+    <input type="text" name="name" placeholder="地點名稱（例：圖書館、三樓自習區）" required />
+    <select name="level">
+      <option value="1">第 1 層（建築）</option>
+      <option value="2">第 2 層（樓層）</option>
+      <option value="3">第 3 層（細部區域）</option>
+    </select>
+    <select name="parent_id">
+      <option value="">（無上層）</option>
+      {% for l in locs %}<option value="{{ l.id }}">L{{ l.level }}: {{ l.name }}</option>{% endfor %}
+    </select>
+    <button type="submit" class="btn">新增地點</button>
+  </form>
+</div>
+<table>
+  <thead><tr><th>ID</th><th>層級</th><th>上層地點</th><th>名稱</th></tr></thead>
+  <tbody>
+  {% for l in locs %}
+    <tr><td>{{ l.id }}</td><td>第 {{ l.level }} 層</td><td>{{ by_id.get(l.parent_id, '-') }}</td><td>{{ l.name }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

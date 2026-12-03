@@ -1,0 +1,29 @@
+{% extends "admin/base.html" %}
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+  <h2 style="margin:0;">物品列表</h2>
+  <div style="display:flex;gap:8px;">
+    <a class="btn btn-sec" href="/admin/items">全部</a>
+    <a class="btn btn-sec" href="/admin/items?status_filter=available">待認領</a>
+    <a class="btn btn-sec" href="/admin/items?status_filter=needs_retake">需補拍</a>
+    <a class="btn btn-sec" href="/admin/items?status_filter=claim_pending">審核中</a>
+    <a class="btn btn-sec" href="/admin/items?status_filter=returned">已領回</a>
+  </div>
+</div>
+<table>
+  <thead><tr><th>預覽</th><th>類別／子類</th><th>狀態</th><th>顏色／材質</th><th>地點／櫃號</th><th>相似度</th><th>操作</th></tr></thead>
+  <tbody>
+  {% for it in items %}
+    <tr>
+      <td><img src="/admin/items/{{ it.id }}/file/thumb.jpg" onerror="this.style.display='none'" style="width:54px;height:54px;object-fit:cover;border-radius:8px;" /></td>
+      <td><strong>{{ it.subcategory or it.category or '未分析' }}</strong><br><small style="color:var(--muted);">{{ it.id[:8] }}</small></td>
+      <td><span class="badge">{{ it.status }}</span>{% if it.is_sensitive %} <span class="badge" style="background:#fee2e2;color:#991b1b;">敏感模糊</span>{% endif %}</td>
+      <td>{{ (it.colors or [])|join('、') }} / {{ it.material or '' }}</td>
+      <td>{{ locs.get(it.location_id, '-') }} / {{ it.storage_slot or '-' }}</td>
+      <td>{{ it.quality_score or '-' }} ({{ it.render_mode or '-' }})</td>
+      <td><a class="btn" href="/admin/items/{{ it.id }}">檢視 3D 與詳情</a></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

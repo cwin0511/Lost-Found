@@ -1,0 +1,33 @@
+{% extends "admin/base.html" %}
+{% block content %}
+<h2>帳號管理（禁止失主自行註冊）</h2>
+<div class="card" style="margin-bottom:18px;">
+  <form method="post" action="/admin/users" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+    <input type="text" name="username" placeholder="帳號" required />
+    <input type="text" name="display_name" placeholder="顯示名稱" required />
+    <select name="role"><option value="owner">失主 (owner)</option><option value="admin">管理員 (admin)</option></select>
+    <input type="password" name="password" placeholder="強密碼" required />
+    <button type="submit" class="btn">建立帳號</button>
+  </form>
+</div>
+<table>
+  <thead><tr><th>ID</th><th>帳號</th><th>顯示名稱</th><th>角色</th><th>狀態</th><th>操作</th></tr></thead>
+  <tbody>
+  {% for u in users %}
+    <tr>
+      <td>{{ u.id }}</td><td>{{ u.username }}</td><td>{{ u.display_name }}</td><td><span class="badge">{{ u.role }}</span></td>
+      <td>{{ '啟用' if u.is_active else '停用' }}</td>
+      <td>
+        {% if u.id != admin.id %}
+        <form method="post" action="/admin/users/{{ u.id }}/toggle" style="margin:0;">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+          <button type="submit" class="btn btn-sec">{{ '停用' if u.is_active else '啟用' }}</button>
+        </form>
+        {% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

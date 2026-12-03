@@ -9,3 +9,7 @@ android/.gradle/
 android/build/
 android/app/build/
 *.log
+.pytest_cache/
+**/.pytest_cache/
+*.keystore
+*.jks

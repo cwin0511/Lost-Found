@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>{% block title %}拾光 Lost&amp;Found 管理後台{% endblock %}</title>
+  <script src="/static/vendor/htmx.min.js"></script>
+  <script type="module" src="/static/vendor/model-viewer.min.js"></script>
+  <style>
+    :root { --teal:#0f766e; --teal-lt:#ccfbf1; --amber:#f59e0b; --bg:#f8fafc; --ink:#0f172a; --muted:#64748b; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family: "Microsoft JhengHei", system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+    header { background:var(--teal); color:#fff; padding:14px 24px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
+    header a { color:#fff; text-decoration:none; margin-right:14px; font-weight:600; font-size:14px; }
+    header a:hover { text-decoration:underline; }
+    main { max-width:1180px; margin:24px auto; padding:0 18px; }
+    .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:14px; margin-bottom:22px; }
+    .card { background:#fff; border-radius:12px; padding:16px; box-shadow:0 1px 6px rgba(15,23,42,.07); }
+    .kpi { font-size:28px; font-weight:700; color:var(--teal); }
+    table { width:100%; border-collapse:collapse; background:#fff; border-radius:12px; overflow:hidden; box-shadow:0 1px 6px rgba(15,23,42,.06); }
+    th, td { padding:10px 12px; border-bottom:1px solid #e2e8f0; text-align:left; font-size:14px; }
+    th { background:#f1f5f9; }
+    .btn { display:inline-block; background:var(--teal); color:#fff; border:none; border-radius:8px; padding:8px 14px; cursor:pointer; text-decoration:none; font-size:13px; font-weight:600; }
+    .btn-sec { background:#475569; }
+    .btn-danger { background:#dc2626; }
+    input, select, textarea { padding:8px 10px; border:1px solid #cbd5e1; border-radius:8px; font-family:inherit; }
+    .badge { padding:2px 8px; border-radius:10px; font-size:12px; background:var(--teal-lt); color:#115e59; font-weight:600; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <strong>拾光 Lost&amp;Found 後台</strong>
+      {% if admin is defined and admin %}
+      <span style="margin-left:18px;">
+        <a href="/admin">儀表板</a>
+        <a href="/admin/items">物品管理</a>
+        <a href="/admin/claims">認領審核</a>
+        <a href="/admin/lost-reports">遺失登記</a>
+        <a href="/admin/locations">地點樹</a>
+        <a href="/admin/users">帳號管理</a>
+        <a href="/pair" target="_blank">配對 QR</a>
+        <a href="/admin/apk">APK 發佈</a>
+        <a href="/admin/export/items.csv">匯出 CSV</a>
+      </span>
+      {% endif %}
+    </div>
+    {% if admin is defined and admin %}
+    <form method="post" action="/admin/logout" style="margin:0;">
+      <span style="font-size:13px; margin-right:8px;">{{ admin.display_name }}</span>
+      <button type="submit" class="btn btn-sec">登出</button>
+    </form>
+    {% endif %}
+  </header>
+  <main>{% block content %}{% endblock %}</main>
+</body>
+</html>

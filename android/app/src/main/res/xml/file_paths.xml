@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="apk_cache" path="updates/" />
+    <cache-path name="glb_cache" path="models/" />
+    <files-path name="scan_frames" path="scans/" />
+</paths>

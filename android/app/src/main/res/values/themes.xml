@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Shiguang" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <style name="Theme.Shiguang.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/teal_deep</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/avd_shiguang_logo</item>
+        <item name="windowSplashScreenAnimationDuration">650</item>
+        <item name="postSplashScreenTheme">@style/Theme.Shiguang</item>
+    </style>
+</resources>

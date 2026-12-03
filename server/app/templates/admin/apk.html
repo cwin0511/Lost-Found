@@ -1,0 +1,24 @@
+{% extends "admin/base.html" %}
+{% block content %}
+<h2>Android APK 版本發佈與更新（內網下載）</h2>
+<div class="card" style="margin-bottom:18px;">
+  {% if has_apk %}
+  <p><strong>目前已發佈 APK：</strong>v{{ info.get('version_name','1.0.0') }}（code {{ info.get('version_code',1) }}，大小 {{ apk_mb }} MB）</p>
+  <p>更新說明：{{ info.get('notes','') }}</p>
+  <a class="btn" href="/download" target="_blank">開啟手機內網下載頁 /download</a>
+  {% else %}
+  <p>尚未上傳 APK，請上傳已簽章的 `app-release.apk`。</p>
+  {% endif %}
+</div>
+<div class="card">
+  <h3 style="margin-top:0;">上傳新版已簽章 APK</h3>
+  <form method="post" action="/admin/apk" enctype="multipart/form-data" style="display:flex;flex-direction:column;gap:10px;max-width:460px;">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+    <label>版本代碼 (version_code)<br><input type="number" name="version_code" value="{{ info.get('version_code', 1) + 1 }}" required /></label>
+    <label>版本名稱 (version_name)<br><input type="text" name="version_name" value="1.0.1" required /></label>
+    <label>更新說明<br><input type="text" name="notes" value="效能優化與介面微調" /></label>
+    <label>APK 檔案<br><input type="file" name="file" accept=".apk" required /></label>
+    <button type="submit" class="btn">上傳並發佈更新</button>
+  </form>
+</div>
+{% endblock %}

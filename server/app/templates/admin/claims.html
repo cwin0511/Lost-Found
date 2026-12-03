@@ -1,0 +1,35 @@
+{% extends "admin/base.html" %}
+{% block content %}
+<h2>認領申請審核</h2>
+<table>
+  <thead><tr><th>ID</th><th>失主</th><th>物品與隱藏線索</th><th>失主回答驗證</th><th>狀態</th><th>審核操作</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr>
+      <td>#{{ r.claim.id }}</td>
+      <td>{{ r.user.display_name if r.user else r.claim.user_id }}</td>
+      <td>
+        {% if r.item %}
+          <a href="/admin/items/{{ r.item.id }}">{{ r.item.subcategory or r.item.category or r.item.id[:8] }}</a><br>
+          <small>櫃號：{{ r.item.storage_slot or '-' }} | 線索：{{ r.item.claim_hint or r.item.notes or '-' }}</small>
+        {% endif %}
+      </td>
+      <td><pre style="margin:0;white-space:pre-wrap;font-size:12px;">{{ r.claim.answers }}</pre></td>
+      <td><span class="badge">{{ r.claim.status }}</span></td>
+      <td>
+        {% if r.claim.status == 'pending' %}
+        <form method="post" action="/admin/claims/{{ r.claim.id }}/review" style="display:flex;gap:6px;flex-wrap:wrap;">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+          <input type="text" name="admin_note" placeholder="審核備註" style="width:120px;" />
+          <button type="submit" name="decision" value="approved" class="btn">核准</button>
+          <button type="submit" name="decision" value="rejected" class="btn btn-danger">退回</button>
+        </form>
+        {% else %}
+          {{ r.claim.admin_note or '-' }}
+        {% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

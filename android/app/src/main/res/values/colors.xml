@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="teal_deep">#0F766E</color>
+    <color name="teal_container">#CCFBF1</color>
+    <color name="amber_warm">#F59E0B</color>
+    <color name="surface_bg">#F8FAFC</color>
+</resources>

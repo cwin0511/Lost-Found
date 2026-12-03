@@ -1,0 +1,47 @@
+{% extends "admin/base.html" %}
+{% block content %}
+<a href="/admin/items">← 返回物品列表</a>
+<h2>{{ item.subcategory or item.category or '物品詳情' }}（{{ item.id }}）</h2>
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;">
+  <div class="card">
+    <h3 style="margin-top:0;">管理員完整 3D 模型檢視（{{ item.render_mode or '無' }}）</h3>
+    {% if has_glb %}
+    <model-viewer src="/admin/items/{{ item.id }}/file/model_full.glb" auto-rotate camera-controls shadow-intensity="1" style="width:100%;height:380px;background:#e2e8f0;border-radius:12px;"></model-viewer>
+    {% else %}
+    <img src="/admin/items/{{ item.id }}/file/photo_spin.webp" style="width:100%;max-height:360px;object-fit:contain;background:#f1f5f9;border-radius:12px;" />
+    {% endif %}
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">管理員欄位（含不公開線索）</h3>
+    <p><strong>狀態：</strong><span class="badge">{{ item.status }}</span> | <strong>相似度評分：</strong>{{ item.quality_score or '-' }}</p>
+    <p><strong>地點與櫃號：</strong>{{ loc_name }} / {{ item.storage_slot or '-' }}</p>
+    <p><strong>顏色／材質：</strong>{{ (item.colors or [])|join('、') }} / {{ item.material or '-' }}</p>
+    <p><strong>品牌／OCR（僅管理員可見）：</strong>{{ item.brand_text or '-' }} / {{ item.ocr_text or '-' }}</p>
+    <p><strong>AI 描述：</strong>{{ item.caption or '-' }}</p>
+    <p><strong>核對線索（僅管理員可見）：</strong>{{ item.claim_hint or '-' }}</p>
+    <p><strong>內部備註：</strong>{{ item.notes or '-' }}</p>
+    {% if item.retake_guides %}
+    <div style="background:#fef2f2;padding:10px;border-radius:8px;margin-bottom:12px;">
+      <strong>補拍導引（第 {{ item.retake_count }} 次）：</strong>
+      <ul>{% for g in item.retake_guides %}<li>{{ g.sector }} {{ g.elevation }}：{{ g.hint }}</li>{% endfor %}</ul>
+    </div>
+    {% endif %}
+    <form method="post" action="/admin/items/{{ item.id }}/status" style="display:flex;gap:8px;align-items:center;">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+      <select name="new_status">
+        <option value="available">待認領 (available)</option>
+        <option value="needs_retake">需補拍 (needs_retake)</option>
+        <option value="returned">已領回 (returned)</option>
+        <option value="expired">逾期下架 (expired)</option>
+      </select>
+      <button type="submit" class="btn">更新狀態</button>
+    </form>
+  </div>
+</div>
+{% if has_compare %}
+<div class="card" style="margin-top:18px;">
+  <h3 style="margin-top:0;">Holdout 品質對比圖</h3>
+  <img src="/admin/items/{{ item.id }}/file/holdout_compare.jpg" style="max-width:100%;border-radius:8px;" />
+</div>
+{% endif %}
+{% endblock %}
