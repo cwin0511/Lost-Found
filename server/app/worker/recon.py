@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
+import logging
 from pathlib import Path
 import shutil
 import subprocess
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import numpy as np
 import trimesh
@@ -39,6 +42,8 @@ from app.worker.render import (
 )
 from app.worker.segment import (
     blur_sensitive_image,
+    get_image_backend_status,
+    get_opencl_status,
     make_edge_extended_texture_image,
     make_masked_training_image,
     save_colmap_mask,
@@ -46,6 +51,18 @@ from app.worker.segment import (
 )
 
 ProgressCb = Callable[[str, int], None]
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _measure_stage(timings_ms: dict[str, float], name: str) -> Iterator[None]:
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        timings_ms[name] = timings_ms.get(name, 0.0) + (
+            time.perf_counter() - started
+        ) * 1000
 
 
 @dataclass
@@ -69,19 +86,92 @@ class ReconResult:
 
 def _run_cmd(cmd: list[str], cwd: Path, timeout: int | None = None) -> subprocess.CompletedProcess:
     cwd.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(
-        cmd,
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    stage = Path(cmd[0]).stem
+    if len(cmd) > 1:
+        stage = f"{stage}/{cmd[1]}"
+    started = time.perf_counter()
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    finally:
+        logger.info(
+            "External stage timing stage=%s elapsed_ms=%.2f",
+            stage,
+            (time.perf_counter() - started) * 1000,
+        )
     if res.returncode != 0:
         tail = (res.stderr or res.stdout or "")[-800:]
         raise RuntimeError(
             f"Command failed ({res.returncode}): {cmd[0]} {cmd[1] if len(cmd) > 1 else ''}\n{tail}"
         )
     return res
+
+
+def _colmap_build_supports_gpu(output: str) -> bool:
+    lowered = output.lower()
+    if "without gpu support" in lowered:
+        return False
+    return "with gpu support" in lowered
+
+
+@lru_cache(maxsize=4)
+def _colmap_has_gpu_support(colmap_bin: str) -> bool:
+    result = subprocess.run(
+        [colmap_bin, "-h"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    output = f"{result.stdout}\n{result.stderr}"
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Unable to inspect COLMAP GPU support ({result.returncode}): {output[-800:]}"
+        )
+    return _colmap_build_supports_gpu(output)
+
+
+@lru_cache(maxsize=1)
+def _nvidia_gpu_available() -> bool:
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return False
+    try:
+        result = subprocess.run(
+            [nvidia_smi, "-L"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning("nvidia-smi timed out; COLMAP will use CPU")
+        return False
+    return result.returncode == 0 and "GPU " in result.stdout
+
+
+def _resolve_colmap_gpu(colmap_bin: str, mode: str) -> bool:
+    if mode == "off":
+        return False
+    if mode not in {"auto", "on"}:
+        raise ValueError(f"Unsupported COLMAP_GPU mode: {mode}")
+
+    if not _colmap_has_gpu_support(colmap_bin):
+        if mode == "on":
+            raise RuntimeError(
+                "COLMAP_GPU=on requires a COLMAP binary built with GPU support"
+            )
+        logger.info("COLMAP binary has no GPU support; SIFT and matching will use CPU")
+        return False
+    if mode == "on":
+        return True
+    if not _nvidia_gpu_available():
+        logger.info("No NVIDIA CUDA GPU detected; COLMAP SIFT and matching will use CPU")
+        return False
+    return True
 
 
 def _select_holdout_names(
@@ -187,6 +277,7 @@ def _run_sequential_sfm(
     single_camera: bool,
     mask_path: Path | None = None,
     filter_stationary: bool = False,
+    use_gpu: bool = False,
 ) -> tuple[Path | None, int, bool]:
     """針對對稱物體或全域匹配對折之序列拍攝，使用相鄰時序匹配（保留鄰近桌面特徵過渡暗面）+ 首尾閉環配對重建。"""
     import cv2
@@ -211,7 +302,7 @@ def _run_sequential_sfm(
         "--ImageReader.camera_model",
         "SIMPLE_RADIAL",
         "--FeatureExtraction.use_gpu",
-        "0",
+        "1" if use_gpu else "0",
         "--SiftExtraction.peak_threshold",
         "0.002",
         "--SiftExtraction.max_num_features",
@@ -226,7 +317,7 @@ def _run_sequential_sfm(
         "--database_path",
         str(seq_db),
         "--FeatureMatching.use_gpu",
-        "0",
+        "1" if use_gpu else "0",
         "--SequentialMatching.overlap",
         "15",
         "--SequentialMatching.quadratic_overlap",
@@ -268,7 +359,7 @@ def _run_sequential_sfm(
                         "--match_type",
                         "pairs",
                         "--FeatureMatching.use_gpu",
-                        "0",
+                        "1" if use_gpu else "0",
                     ],
                     log_cwd,
                 )
@@ -314,12 +405,21 @@ def _fallback_photo_mode(
     n_registered: int,
     reason: str,
     dims_cm: dict[str, float] | None = None,
+    segment_fn: Callable[[Path], tuple[np.ndarray, np.ndarray]] = segment_image,
+    stage_timings_ms: dict[str, float] | None = None,
+    approved_photo_only: bool = False,
 ) -> ReconResult:
+    timings = stage_timings_ms if stage_timings_ms is not None else {}
     if masks is None:
         masks = {}
+        mask_started = time.perf_counter()
         for p in selected_paths[:36]:
-            _, m = segment_image(p)
+            _, m = segment_fn(p)
             masks[p.name] = m
+        timings["fallback_mask_generation_ms"] = (
+            time.perf_counter() - mask_started
+        ) * 1000
+    preview_started = time.perf_counter()
     generate_photo_spin_preview(
         selected_paths,
         masks,
@@ -327,9 +427,16 @@ def _fallback_photo_mode(
         out_dir / "photo_spin.webp",
         out_dir / "thumb.jpg",
     )
+    timings["photo_spin_render_ms"] = (time.perf_counter() - preview_started) * 1000
     elapsed = round(time.perf_counter() - t0, 2)
+    metrics: dict[str, Any] = {
+        "fallback_reason": reason,
+        "elapsed_sec": elapsed,
+        "compute_backends": get_image_backend_status(),
+        "stage_timings_ms": dict(timings),
+    }
     return ReconResult(
-        status="available",
+        status="available" if approved_photo_only else "needs_retake",
         render_mode="photo",
         quality_score=None,
         elapsed_sec=elapsed,
@@ -338,7 +445,7 @@ def _fallback_photo_mode(
         n_registered=n_registered,
         dims_cm=dims_cm,
         reason=reason,
-        metrics_json={"fallback_reason": reason, "elapsed_sec": elapsed},
+        metrics_json=metrics,
     )
 
 
@@ -353,6 +460,9 @@ def reconstruct_item(
     progress_cb: ProgressCb | None = None,
 ) -> ReconResult:
     t0 = time.perf_counter()
+    stage_timings_ms: dict[str, float] = {}
+    opencl_operations_used: set[str] = set()
+    colmap_use_gpu: bool | None = None
     settings = get_settings()
     colmap_bin = settings.COLMAP_BIN
     openmvs_dir = Path(settings.OPENMVS_DIR)
@@ -361,6 +471,29 @@ def reconstruct_item(
         if progress_cb:
             progress_cb(step, pct)
 
+    def _timed_segment_image(image_path: Path) -> tuple[np.ndarray, np.ndarray]:
+        with _measure_stage(stage_timings_ms, "segment_image_ms"):
+            return segment_image(image_path, timings_ms=stage_timings_ms)
+
+    def _compute_backends() -> dict[str, Any]:
+        backends = get_image_backend_status(opencl_operations_used)
+        backends["colmap_sift_matching"] = (
+            "CUDA GPU" if colmap_use_gpu else "CPU" if colmap_use_gpu is False else "not run"
+        )
+        return backends
+
+    def _photo_fallback(*args: Any, **kwargs: Any) -> ReconResult:
+        kwargs.setdefault("segment_fn", _timed_segment_image)
+        kwargs.setdefault("stage_timings_ms", stage_timings_ms)
+        result = _fallback_photo_mode(*args, **kwargs)
+        result.metrics_json["compute_backends"] = _compute_backends()
+        logger.info(
+            "Reconstruction stage timings ms=%s backends=%s",
+            result.metrics_json.get("stage_timings_ms", {}),
+            result.metrics_json["compute_backends"],
+        )
+        return result
+
     if work_dir.exists():
         shutil.rmtree(work_dir, ignore_errors=True)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -368,16 +501,17 @@ def reconstruct_item(
 
     _prog("preprocess", 5)
     norm_dir = work_dir / "norm_frames"
-    frames = normalize_and_select_frames(
-        input_images,
-        norm_dir,
-        max_edge=1600,
-        target_per_session=72,
-        session_override=session_override,
-    )
+    with _measure_stage(stage_timings_ms, "frame_preprocessing_ms"):
+        frames = normalize_and_select_frames(
+            input_images,
+            norm_dir,
+            max_edge=1600,
+            target_per_session=72,
+            session_override=session_override,
+        )
     selected_paths = [f.out_path for f in frames]
     if len(selected_paths) < 12:
-        return _fallback_photo_mode(
+        return _photo_fallback(
             selected_paths,
             out_dir,
             None,
@@ -401,6 +535,12 @@ def reconstruct_item(
     sparse_root.mkdir(parents=True, exist_ok=True)
     log_cwd = work_dir / "logs"
     log_cwd.mkdir(parents=True, exist_ok=True)
+    colmap_use_gpu = _resolve_colmap_gpu(colmap_bin, settings.COLMAP_GPU)
+    logger.info(
+        "Image processing backends: OpenCV OpenCL=%s; COLMAP SIFT/matching=%s",
+        get_opencl_status(),
+        "CUDA GPU" if colmap_use_gpu else "CPU",
+    )
 
     feat_cmd = [
         colmap_bin,
@@ -414,7 +554,7 @@ def reconstruct_item(
         "--ImageReader.camera_model",
         "SIMPLE_RADIAL",
         "--FeatureExtraction.use_gpu",
-        "0",
+        "1" if colmap_use_gpu else "0",
         "--SiftExtraction.peak_threshold",
         "0.002",
         "--SiftExtraction.max_num_features",
@@ -424,9 +564,10 @@ def reconstruct_item(
     if multi_session or stationary_camera:
         sfm_masks = work_dir / "sfm_masks"
         dilate_px = 0 if stationary_camera else 8
-        for f in frames:
-            _, mask = segment_image(f.out_path)
-            save_colmap_mask(mask, sfm_masks / f"{f.out_path.name}.png", dilate_px=dilate_px)
+        with _measure_stage(stage_timings_ms, "sfm_mask_generation_ms"):
+            for f in frames:
+                _, mask = _timed_segment_image(f.out_path)
+                save_colmap_mask(mask, sfm_masks / f"{f.out_path.name}.png", dilate_px=dilate_px)
         feat_cmd.extend(["--ImageReader.mask_path", str(sfm_masks)])
 
     _run_cmd(feat_cmd, log_cwd)
@@ -438,7 +579,7 @@ def reconstruct_item(
         "--database_path",
         str(db_path),
         "--FeatureMatching.use_gpu",
-        "0",
+        "1" if colmap_use_gpu else "0",
     ]
     if stationary_camera:
         ex_match_cmd.extend(["--TwoViewGeometry.filter_stationary_matches", "1"])
@@ -487,6 +628,7 @@ def reconstruct_item(
             single_camera,
             mask_path=sfm_masks if (multi_session or stationary_camera) else None,
             filter_stationary=stationary_camera,
+            use_gpu=colmap_use_gpu,
         )
         if seq_sparse is not None and (
             best_sparse is None
@@ -501,7 +643,7 @@ def reconstruct_item(
             best_reg_count = seq_reg
 
     if best_sparse is None or best_reg_count < max(12, int(0.50 * len(selected_paths))):
-        return _fallback_photo_mode(
+        return _photo_fallback(
             selected_paths,
             out_dir,
             None,
@@ -540,11 +682,12 @@ def reconstruct_item(
     undist_images_dir = undist_dir / "images"
     all_rgb: dict[str, np.ndarray] = {}
     all_masks: dict[str, np.ndarray] = {}
-    for pose in full_model.images.values():
-        img_p = undist_images_dir / pose.name
-        rgb, mask = segment_image(img_p)
-        all_rgb[pose.name] = rgb
-        all_masks[pose.name] = mask
+    with _measure_stage(stage_timings_ms, "registered_image_segmentation_ms"):
+        for pose in full_model.images.values():
+            img_p = undist_images_dir / pose.name
+            rgb, mask = _timed_segment_image(img_p)
+            all_rgb[pose.name] = rgb
+            all_masks[pose.name] = mask
 
     center, basis = compute_object_frame(full_model)
     view_angles = compute_view_angles(full_model.images, center, basis)
@@ -594,7 +737,7 @@ def reconstruct_item(
     fg_pts_xyz = _get_foreground_points_xyz(train_model, train_masks)
     n_fg_pts = len(fg_pts_xyz)
     if n_fg_pts < 60:
-        return _fallback_photo_mode(
+        return _photo_fallback(
             [undist_images_dir / n for n in reg_names],
             out_dir,
             all_masks,
@@ -711,7 +854,7 @@ def reconstruct_item(
             grid_res=192,
         )
         if vh_fallback is None or len(vh_fallback.faces) < 20:
-            return _fallback_photo_mode(
+            return _photo_fallback(
                 [undist_images_dir / n for n in reg_names],
                 out_dir,
                 all_masks,
@@ -760,7 +903,12 @@ def reconstruct_item(
     _prog("texture_export", 85)
     tex_images_dir = work_dir / "train_tex_images"
     for tn in train_model.images_by_name.keys():
-        make_edge_extended_texture_image(all_rgb[tn], all_masks[tn], tex_images_dir / tn)
+        make_edge_extended_texture_image(
+            all_rgb[tn],
+            all_masks[tn],
+            tex_images_dir / tn,
+            opencl_operations_used=opencl_operations_used,
+        )
     for hn in holdout_names:
         assert not (tex_images_dir / hn).exists()
 
@@ -816,10 +964,21 @@ def reconstruct_item(
         blur_images_dir = work_dir / "train_undist_blur" / "images"
         blur_images_dir.mkdir(parents=True, exist_ok=True)
         train_blur_rgb: dict[str, np.ndarray] = {}
-        for tn in train_model.images_by_name.keys():
-            blurred = blur_sensitive_image(all_rgb[tn], all_masks[tn])
-            train_blur_rgb[tn] = blurred
-            make_edge_extended_texture_image(blurred, all_masks[tn], blur_images_dir / tn)
+        with _measure_stage(stage_timings_ms, "sensitive_image_processing_ms"):
+            for tn in train_model.images_by_name.keys():
+                blurred = blur_sensitive_image(
+                    all_rgb[tn],
+                    all_masks[tn],
+                    timings_ms=stage_timings_ms,
+                    opencl_operations_used=opencl_operations_used,
+                )
+                train_blur_rgb[tn] = blurred
+                make_edge_extended_texture_image(
+                    blurred,
+                    all_masks[tn],
+                    blur_images_dir / tn,
+                    opencl_operations_used=opencl_operations_used,
+                )
         _run_cmd(
             [
                 str(openmvs_dir / "InterfaceCOLMAP.exe"),
@@ -885,7 +1044,7 @@ def reconstruct_item(
             if retake_count >= 2 and not q_report.passed
             else f"表面具透明折射或強反光特性（SSIM={q_report.mean_ssim:.3f}），自動切換為 360° 實拍照片模式"
         )
-        res_fb = _fallback_photo_mode(
+        res_fb = _photo_fallback(
             [undist_images_dir / n for n in reg_names],
             out_dir,
             all_masks,
@@ -940,7 +1099,14 @@ def reconstruct_item(
         "n_registered": len(reg_names),
         "n_holdout": len(holdout_names),
         "per_view": [v.__dict__ for v in q_report.per_view],
+        "stage_timings_ms": dict(stage_timings_ms),
+        "compute_backends": _compute_backends(),
     }
+    logger.info(
+        "Reconstruction stage timings ms=%s backends=%s",
+        metrics["stage_timings_ms"],
+        metrics["compute_backends"],
+    )
     _prog("done", 100)
     return ReconResult(
         status=final_status,

@@ -255,7 +255,7 @@ def admin_update_item_status(
     item = db.get(Item, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="找不到物品")
-    if new_status not in {"available", "needs_retake", "returned", "expired"}:
+    if new_status not in {"available", "needs_retake", "failed", "returned", "expired"}:
         raise HTTPException(status_code=400, detail="無效的狀態")
     item.status = new_status
     item.updated_at = utcnow()

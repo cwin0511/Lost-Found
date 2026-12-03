@@ -32,9 +32,9 @@ import tw.lostfound.shiguang.ui.home.AnimatedSplashScreen
 import tw.lostfound.shiguang.ui.home.HomeScreen
 import tw.lostfound.shiguang.ui.pair.LoginScreen
 import tw.lostfound.shiguang.ui.pair.PairScreen
-import tw.lostfound.shiguang.ui.scan.CaptureScreen
+import tw.lostfound.shiguang.ui.scan.PhotoCaptureScreen
 import tw.lostfound.shiguang.ui.scan.InfoFormScreen
-import tw.lostfound.shiguang.ui.scan.InstantSpinPreviewScreen
+import tw.lostfound.shiguang.ui.scan.MultiPhotoPreviewScreen
 import tw.lostfound.shiguang.ui.scan.ProcessingAndRetakeScreen
 import tw.lostfound.shiguang.ui.search.SearchScreen
 import tw.lostfound.shiguang.ui.theme.ShiguangTheme
@@ -125,14 +125,14 @@ class MainActivity : ComponentActivity() {
                             arguments = listOf(navArgument("retake") { type = NavType.BoolType; defaultValue = false }),
                         ) { backStack ->
                             val isRetake = backStack.arguments?.getBoolean("retake") ?: false
-                            CaptureScreen(
+                            PhotoCaptureScreen(
                                 retakeMode = isRetake,
                                 onBack = { nav.popBackStack() },
-                                onFinishedCapture = { nav.navigate("spin_preview") },
+                                onFinishedCapture = { nav.navigate("photo_preview") },
                             )
                         }
-                        composable("spin_preview") {
-                            InstantSpinPreviewScreen(
+                            composable("photo_preview") {
+                                MultiPhotoPreviewScreen(
                                 onBackToRetake = { nav.popBackStack() },
                                 onContinueToForm = { nav.navigate("info_form") },
                                 onQuickSubmitRetake = { key ->

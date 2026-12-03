@@ -16,31 +16,27 @@ class FastScanSelector(
     val maxInterFrameMad: Float = 0.22f,
     val minVisualDelta: Float = 0.045f,
     val minGyroDeltaDeg: Float = 8.5f,
+    val minimumAzimuthSpanDeg: Float = 240f,
+    val minimumFramesBeforeManualFinish: Int = 16,
 ) {
     private val framesByPhase = mutableMapOf<CapturePhase, MutableList<LocalCapturedFrame>>()
-    private var firstRoi: FloatArray? = null
     private var lastSavedRoi: FloatArray? = null
     private var prevRoi: FloatArray? = null
     private var lastSavedAz: Float? = null
     private var lastSavedEl: Float? = null
     private var lastSavedMs: Long = 0L
     private var hadMotionSinceLastSave: Boolean = false
-    private var peakDistFromFirst: Float = 0f
-    private var lastDistFromFirst: Float = 0f
     private var lastInterFrameMad: Float = 0f
     private val azHistory = mutableListOf<Float>()
 
     fun beginPhase(phase: CapturePhase, currentAzDeg: Float) {
         framesByPhase[phase] = mutableListOf()
-        firstRoi = null
         lastSavedRoi = null
         prevRoi = null
         lastSavedAz = currentAzDeg
         lastSavedEl = null
         lastSavedMs = 0L
         hadMotionSinceLastSave = false
-        peakDistFromFirst = 0f
-        lastDistFromFirst = 0f
         lastInterFrameMad = 0f
         azHistory.clear()
     }
@@ -62,7 +58,7 @@ class FastScanSelector(
             hadMotionSinceLastSave = true
         }
 
-        if (phase == CapturePhase.RETAKE || isPhaseComplete(phase)) return false
+        if (phase == CapturePhase.RETAKE || isPhaseComplete(phase) || isCaptureLimitReached(phase)) return false
         if (angularVel > maxAngularVel || interMad > maxInterFrameMad) return false
         if (sharpness < minSharpness || brightness !in 25.0..242.0) return false
         if (lastSavedMs > 0L && nowMs - lastSavedMs < minIntervalMs) return false
@@ -91,14 +87,6 @@ class FastScanSelector(
         nowMs: Long,
     ) {
         framesByPhase.getOrPut(phase) { mutableListOf() }.add(frame)
-        if (firstRoi == null) {
-            firstRoi = roi
-        } else if (firstRoi!!.size == roi.size) {
-            lastDistFromFirst = mad(roi, firstRoi!!)
-            if (lastDistFromFirst > peakDistFromFirst) {
-                peakDistFromFirst = lastDistFromFirst
-            }
-        }
         lastSavedRoi = roi
         lastSavedAz = frame.azimuthDeg
         lastSavedEl = frame.elevationDeg
@@ -115,7 +103,18 @@ class FastScanSelector(
 
     fun totalFramesFor(phase: CapturePhase): Int = framesByPhase[phase]?.size ?: 0
 
-    fun progress(phase: CapturePhase): Pair<Int, Int> = totalFramesFor(phase) to targetFor(phase)
+    fun progress(phase: CapturePhase): Pair<Int, Int> =
+        minOf(totalFramesFor(phase), targetFor(phase)) to targetFor(phase)
+
+    fun isCaptureLimitReached(phase: CapturePhase): Boolean =
+        totalFramesFor(phase) >= targetFor(phase) + 8
+
+    fun canFinishManually(phase: CapturePhase): Boolean =
+        totalFramesFor(phase) >= minimumFramesBeforeManualFinish &&
+            (hasSufficientAzimuthCoverage() || isCaptureLimitReached(phase))
+
+    fun hasSufficientAzimuthCoverage(): Boolean =
+        azimuthSpanDeg() >= minimumAzimuthSpanDeg
 
     fun azimuthSpanDeg(): Float {
         if (azHistory.size < 2) return 0f
@@ -129,15 +128,7 @@ class FastScanSelector(
     }
 
     fun isPhaseComplete(phase: CapturePhase): Boolean {
-        val n = totalFramesFor(phase)
-        if (n >= targetFor(phase)) return true
-        if (azimuthSpanDeg() < 90f) {
-            val minLoopFrames = if (phase == CapturePhase.UPRIGHT) 20 else 16
-            if (n >= minLoopFrames && peakDistFromFirst >= 0.18f && lastDistFromFirst <= peakDistFromFirst * 0.52f) {
-                return true
-            }
-        }
-        return false
+        return totalFramesFor(phase) >= targetFor(phase) && hasSufficientAzimuthCoverage()
     }
 
     fun speedState(angularVel: Float): SpeedState = when {

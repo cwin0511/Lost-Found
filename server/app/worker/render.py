@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Iterable
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 import trimesh
 
 from app.worker.colmap_io import CameraModel, ImagePose
@@ -471,3 +472,48 @@ def generate_photo_spin_preview(
         quality=82,
     )
     frames[0].save(thumb_jpg_path, format="JPEG", quality=90)
+
+
+def generate_quick_photo_preview(
+    image_paths: list[Path],
+    output_path: Path,
+    max_frames: int = 20,
+    cell_size: int = 256,
+) -> int:
+    if not image_paths:
+        raise ValueError("快速預覽至少需要一張照片")
+
+    indexes = np.linspace(0, len(image_paths) - 1, min(max_frames, len(image_paths)), dtype=int)
+    selected_paths = [image_paths[int(i)] for i in indexes]
+    columns = 4
+    rows = (len(selected_paths) + columns - 1) // columns
+    sheet = Image.new("RGB", (columns * cell_size, rows * cell_size), (244, 244, 244))
+    rendered = 0
+
+    for path in selected_paths:
+        try:
+            with Image.open(path) as source:
+                frame = ImageOps.exif_transpose(source).convert("RGB")
+            frame.thumbnail((cell_size - 8, cell_size - 8), Image.Resampling.LANCZOS)
+        except (OSError, ValueError):
+            continue
+
+        x = (rendered % columns) * cell_size + (cell_size - frame.width) // 2
+        y = (rendered // columns) * cell_size + (cell_size - frame.height) // 2
+        sheet.paste(frame, (x, y))
+        rendered += 1
+
+    if rendered == 0:
+        raise ValueError("快速預覽沒有可用照片")
+
+    rows = (rendered + columns - 1) // columns
+    if rows < sheet.height // cell_size:
+        sheet = sheet.crop((0, 0, sheet.width, rows * cell_size))
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = BytesIO()
+    sheet.save(encoded, format="JPEG", quality=76, optimize=True)
+    temp_path = output_path.with_name(f"{output_path.stem}.tmp.jpg")
+    temp_path.write_bytes(encoded.getvalue())
+    temp_path.replace(output_path)
+    return rendered

@@ -143,7 +143,6 @@ class ScanDraftStore @Inject constructor() {
     var retakeItemId: String? = null
     var retakeSession: String = "R1"
     var retakeGuides: List<RetakeGuideDto> = emptyList()
-    var retakeTargets: List<Pair<Float, Float>> = emptyList()
     var retakeFoundAt: String? = null
     var retakeLocationId: Int? = null
     var retakeStorageSlot: String? = null
@@ -156,7 +155,6 @@ class ScanDraftStore @Inject constructor() {
         frames.clear()
         retakeItemId = null
         retakeGuides = emptyList()
-        retakeTargets = emptyList()
         retakeFoundAt = null
         retakeLocationId = null
         retakeStorageSlot = null

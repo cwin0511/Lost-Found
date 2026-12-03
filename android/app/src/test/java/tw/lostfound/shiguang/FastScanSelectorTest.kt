@@ -7,7 +7,6 @@ import org.junit.Test
 import tw.lostfound.shiguang.ui.scan.CapturePhase
 import tw.lostfound.shiguang.ui.scan.FastScanSelector
 import tw.lostfound.shiguang.ui.scan.LocalCapturedFrame
-import tw.lostfound.shiguang.ui.scan.ScanDraftStore
 import tw.lostfound.shiguang.ui.scan.SpeedState
 import kotlin.math.PI
 import kotlin.math.cos
@@ -31,14 +30,12 @@ class FastScanSelectorTest {
     }
 
     @Test
-    fun stationaryPhoneTurntableRotationCompletesUnder30sAndPreservesOrder() {
+    fun stationaryPhoneTurntableRotationCannotComplete3dPhase() {
         val sel = FastScanSelector()
         sel.beginPhase(CapturePhase.UPRIGHT, 10f)
-        var phaseADoneSec = -1f
 
-        // 10 fps, stationary camera (az=10, el=35), item rotates 360 deg in 12s
+        // The item rotates, but the phone remains stationary.
         for (step in 0 until 120) {
-            val t = step * 0.1f
             val itemAngle = step * 3f
             val roi = syntheticPatch(itemAngle)
             val nowMs = 1000L + step * 100L
@@ -50,44 +47,11 @@ class FastScanSelectorTest {
                     nowMs,
                 )
             }
-            if (sel.isPhaseComplete(CapturePhase.UPRIGHT) && phaseADoneSec < 0f) {
-                phaseADoneSec = t
-            }
         }
-        assertTrue("Phase A should complete <= 12s, got $phaseADoneSec", phaseADoneSec in 0f..12f)
-
-        sel.beginPhase(CapturePhase.FLIPPED, 10f)
-        var phaseBDoneSec = -1f
-        for (step in 0 until 90) {
-            val t = step * 0.1f
-            val itemAngle = step * 4f
-            val roi = syntheticPatch(itemAngle)
-            val nowMs = 20000L + step * 100L
-            if (sel.shouldCapture(CapturePhase.FLIPPED, 10f, 35f, 75.0, 128.0, 0.02f, roi, nowMs)) {
-                sel.commit(
-                    CapturePhase.FLIPPED,
-                    LocalCapturedFrame(step, "B", "/tmp/B_$step.jpg", 10f, 35f),
-                    roi,
-                    nowMs,
-                )
-            }
-            if (sel.isPhaseComplete(CapturePhase.FLIPPED) && phaseBDoneSec < 0f) {
-                phaseBDoneSec = t
-            }
-        }
-        assertTrue("Phase B should complete <= 9s, got $phaseBDoneSec", phaseBDoneSec in 0f..9f)
-        assertTrue("Total scan < 25s", phaseADoneSec + phaseBDoneSec < 25f)
-
-        val finalFrames = sel.finalFrames()
-        val aFrames = finalFrames.filter { it.session == "A" }
-        val bFrames = finalFrames.filter { it.session == "B" }
-        assertEquals((0 until aFrames.size).toList(), aFrames.map { it.idx })
-        assertEquals((0 until bFrames.size).toList(), bFrames.map { it.idx })
-
-        val store = ScanDraftStore()
-        store.frames = finalFrames.toMutableList()
-        val spinOrder = store.sortedFor360Spin()
-        assertEquals((0 until aFrames.size).toList(), spinOrder.map { it.idx })
+        assertTrue(sel.totalFramesFor(CapturePhase.UPRIGHT) >= sel.targetFor(CapturePhase.UPRIGHT))
+        assertEquals(0f, sel.azimuthSpanDeg(), 0.01f)
+        assertFalse(sel.isPhaseComplete(CapturePhase.UPRIGHT))
+        assertFalse(sel.hasSufficientAzimuthCoverage())
     }
 
     @Test
@@ -149,5 +113,94 @@ class FastScanSelectorTest {
         }
         assertTrue(sel.azimuthSpanDeg() > 200f)
         assertTrue(sel.isPhaseComplete(CapturePhase.UPRIGHT))
+    }
+
+    @Test
+    fun phaseNeedsFrameTargetAndCameraAzimuthCoverage() {
+        val sel = FastScanSelector()
+        sel.beginPhase(CapturePhase.UPRIGHT, 0f)
+
+        for (frame in 0 until 40) {
+            val azimuth = frame * 6f
+            sel.commit(
+                CapturePhase.UPRIGHT,
+                LocalCapturedFrame(frame, "A", "/tmp/partial_$frame.jpg", azimuth, 35f),
+                syntheticPatch(azimuth),
+                1000L + frame * 300L,
+            )
+        }
+
+        assertTrue(sel.totalFramesFor(CapturePhase.UPRIGHT) >= sel.targetFor(CapturePhase.UPRIGHT))
+        assertTrue(sel.azimuthSpanDeg() < sel.minimumAzimuthSpanDeg)
+        assertFalse(sel.isPhaseComplete(CapturePhase.UPRIGHT))
+    }
+
+    @Test
+    fun insufficientCoverageHasBoundedCaptureAndExplicitManualFinish() {
+        val sel = FastScanSelector()
+        sel.beginPhase(CapturePhase.UPRIGHT, 0f)
+        val limit = sel.targetFor(CapturePhase.UPRIGHT) + 8
+
+        for (frame in 0 until limit) {
+            sel.commit(
+                CapturePhase.UPRIGHT,
+                LocalCapturedFrame(frame, "A", "/tmp/limit_$frame.jpg", 0f, 35f),
+                syntheticPatch(frame * 12f),
+                1000L + frame * 300L,
+            )
+        }
+
+        assertTrue(sel.isCaptureLimitReached(CapturePhase.UPRIGHT))
+        assertFalse(sel.shouldCapture(
+            CapturePhase.UPRIGHT,
+            0f,
+            35f,
+            80.0,
+            128.0,
+            0.1f,
+            syntheticPatch(180f),
+            20000L,
+        ))
+        assertTrue(sel.canFinishManually(CapturePhase.UPRIGHT))
+        assertEquals(sel.targetFor(CapturePhase.UPRIGHT), sel.progress(CapturePhase.UPRIGHT).first)
+    }
+
+    @Test
+    fun repeatedVisualPatternDoesNotCompleteBeforeCaptureTarget() {
+        val sel = FastScanSelector()
+        sel.beginPhase(CapturePhase.UPRIGHT, 10f)
+        val firstRoi = syntheticPatch(0f)
+
+        for (frame in 0 until 20) {
+            val roi = if (frame == 19) firstRoi else syntheticPatch(frame * 24f)
+            sel.commit(
+                CapturePhase.UPRIGHT,
+                LocalCapturedFrame(frame, "A", "/tmp/repeat_$frame.jpg", 10f, 35f),
+                roi,
+                1000L + frame * 300L,
+            )
+        }
+
+        assertFalse(sel.isPhaseComplete(CapturePhase.UPRIGHT))
+        assertTrue(sel.azimuthSpanDeg() < 90f)
+    }
+
+    @Test
+    fun phoneHeadingSpanAloneDoesNotCompleteBeforeFrameTarget() {
+        val sel = FastScanSelector()
+        sel.beginPhase(CapturePhase.UPRIGHT, 0f)
+
+        for (frame in 0 until 20) {
+            val azimuth = frame * 18f
+            sel.commit(
+                CapturePhase.UPRIGHT,
+                LocalCapturedFrame(frame, "A", "/tmp/orbit_$frame.jpg", azimuth, 35f),
+                syntheticPatch(azimuth),
+                1000L + frame * 300L,
+            )
+        }
+
+        assertTrue(sel.azimuthSpanDeg() >= 300f)
+        assertFalse(sel.isPhaseComplete(CapturePhase.UPRIGHT))
     }
 }

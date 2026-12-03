@@ -11,6 +11,7 @@ from sqlmodel import Session, select
 from app.db import tokenize_for_fts
 from app.models import Item, ItemEmbedding, Location
 from app.search.embeddings import blob_to_vec, get_embedder
+from app.search.vocabulary import CATEGORY_ALIASES, SUBCATEGORY_ALIASES
 from app.worker.features import CATEGORIES, COLOR_PALETTE, MATERIALS, SUBCATEGORIES
 
 PUBLIC_SEARCH_STATUSES = {"available", "claim_pending"}
@@ -103,14 +104,27 @@ def parse_query_cues(query_text: str | None) -> dict[str, Any]:
         if k in q and v not in found_mats:
             found_mats.append(v)
 
-    found_cats: list[str] = [c for c in CATEGORIES if c in q]
     found_subs: list[str] = []
-    for cat, subs in SUBCATEGORIES.items():
-        for s in subs:
-            if s in q or (len(s) >= 2 and s[-2:] in q):
-                found_subs.append(s)
-                if cat not in found_cats:
-                    found_cats.append(cat)
+    for alias, canonical in sorted(
+        SUBCATEGORY_ALIASES.items(),
+        key=lambda pair: len(pair[0]),
+        reverse=True,
+    ):
+        if alias in q and canonical not in found_subs:
+            found_subs.append(canonical)
+
+    found_cats: list[str] = [category for category in CATEGORIES if category in q]
+    for alias, canonical in sorted(
+        CATEGORY_ALIASES.items(),
+        key=lambda pair: len(pair[0]),
+        reverse=True,
+    ):
+        if alias in q and canonical not in found_cats:
+            found_cats.append(canonical)
+    for subcategory in found_subs:
+        for category, subcategories in SUBCATEGORIES.items():
+            if subcategory in subcategories and category not in found_cats:
+                found_cats.append(category)
 
     alnum_terms = [t.lower() for t in re.findall(r"[A-Za-z0-9_-]{2,}", q)]
     return {

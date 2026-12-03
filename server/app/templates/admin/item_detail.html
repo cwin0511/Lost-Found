@@ -4,11 +4,11 @@
 <h2>{{ item.subcategory or item.category or '物品詳情' }}（{{ item.id }}）</h2>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;">
   <div class="card">
-    <h3 style="margin-top:0;">管理員完整 3D 模型檢視（{{ item.render_mode or '無' }}）</h3>
+    <h3 style="margin-top:0;">物品照片（{{ item.render_mode or '無' }}）</h3>
     {% if has_glb %}
     <model-viewer src="/admin/items/{{ item.id }}/file/model_full.glb" auto-rotate camera-controls shadow-intensity="1" style="width:100%;height:380px;background:#e2e8f0;border-radius:12px;"></model-viewer>
     {% else %}
-    <img src="/admin/items/{{ item.id }}/file/photo_spin.webp" style="width:100%;max-height:360px;object-fit:contain;background:#f1f5f9;border-radius:12px;" />
+    <img src="/admin/items/{{ item.id }}/file/photo.png" style="width:100%;max-height:360px;object-fit:contain;background:#f1f5f9;border-radius:12px;" />
     {% endif %}
   </div>
   <div class="card">
@@ -31,6 +31,7 @@
       <select name="new_status">
         <option value="available">待認領 (available)</option>
         <option value="needs_retake">需補拍 (needs_retake)</option>
+        <option value="failed">處理失敗 (failed)</option>
         <option value="returned">已領回 (returned)</option>
         <option value="expired">逾期下架 (expired)</option>
       </select>

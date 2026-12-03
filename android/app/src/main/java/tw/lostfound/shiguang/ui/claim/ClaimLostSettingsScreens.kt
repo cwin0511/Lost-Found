@@ -261,7 +261,7 @@ fun LostReportScreen(
             }
             matched.forEach { iid ->
                 ElevatedCard(modifier = Modifier.fillMaxWidth().clickable { onOpenItem(iid) }) {
-                    Text("點擊查看比對物品 3D 模型：$iid", modifier = Modifier.padding(14.dp), fontWeight = FontWeight.Medium)
+                    Text("點擊查看比對物品照片：$iid", modifier = Modifier.padding(14.dp), fontWeight = FontWeight.Medium)
                 }
             }
         }

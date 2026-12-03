@@ -203,7 +203,7 @@ fun AnimatedSplashScreen(
                 )
             }
             Text(
-                "3D 視角失物建檔與智慧招領",
+                "物品照片建檔與智慧招領",
                 style = MaterialTheme.typography.bodyLarge,
                 color = Color(0xFFCCFBF1),
             )
@@ -354,7 +354,7 @@ fun HomeScreen(
             // Feature 1: 掃描歸檔
             HeroModeCard(
                 title = "掃描歸檔",
-                subtitle = if (session.isAdmin) "免定位墊 360° 全角度環繞掃描（含翻面）→ AI 特徵分析與 3D 模型建檔" else "管理員專用功能：快速 360° 掃描並建檔拾獲物品",
+                subtitle = if (session.isAdmin) "拍攝 4–6 張不同角度照片 → 自動去背、辨識特徵並快速建檔" else "管理員專用功能：拍攝多角度物品照片並自動處理",
                 badgeText = if (retakes.isNotEmpty()) "${retakes.size} 件待補拍" else null,
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = Color.White,
@@ -367,7 +367,7 @@ fun HomeScreen(
             // Feature 2: 失物招領
             HeroModeCard(
                 title = "失物招領",
-                subtitle = "關鍵字、多條件與以圖搜圖 → 熵減逐題縮小範圍 → 懸浮 360° 3D 檢視與認領",
+                subtitle = "輸入關鍵字或照片 → 確認外觀特徵、逐步縮小搜尋範圍 → 查看照片並認領",
                 badgeText = if (recent.isNotEmpty()) "${recent.size}+ 件待認領" else null,
                 containerColor = Color(0xFF1E293B),
                 contentColor = Color.White,
@@ -415,20 +415,19 @@ fun HomeScreen(
                 Text("最新入庫待認領物品", style = MaterialTheme.typography.titleMedium)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(recent, key = { it.id }) { item ->
-                        val spinFile = if (item.render_mode == "photo") "photo_spin.webp" else "spin.webp"
                         ElevatedCard(
                             modifier = Modifier.width(156.dp).clickable { onOpenItemDetail(item.id) },
                         ) {
                             Column {
                                 AsyncImage(
-                                    model = "${PLACEHOLDER_BASE_URL}api/items/${item.id}/files/$spinFile",
+                                    model = "${PLACEHOLDER_BASE_URL}api/items/${item.id}/files/thumb.jpg",
                                     contentDescription = item.subcategory ?: item.category,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxWidth().height(124.dp).background(Color(0xFFF1F5F9)),
                                 )
                                 Column(modifier = Modifier.padding(10.dp)) {
                                     Text(item.subcategory ?: item.category ?: "拾獲物", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(item.colors.joinToString(" / ").ifBlank { "查看 3D 模型" }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                    Text(item.colors.joinToString(" / ").ifBlank { "查看物品照片" }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                                 }
                             }
                         }

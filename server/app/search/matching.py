@@ -107,7 +107,7 @@ def match_lost_report_to_items(
                 report.user_id,
                 "lost_match",
                 "發現疑似符合您遺失登記的物品",
-                f"系統比對到一件「{label}」，請點擊查看 3D 模型確認是否為您的失物。",
+                f"系統比對到一件「{label}」，請點擊查看多角度照片確認是否為您的失物。",
                 {"item_id": iid, "lost_report_id": report.id},
             )
     return matched_ids

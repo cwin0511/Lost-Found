@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import re
+import time
 
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -38,6 +42,7 @@ def normalize_and_select_frames(
     session_override: str | None = None,
 ) -> list[FrameInfo]:
     """正規化消費級手機照片（EXIF 轉正、等比例縮放至長邊 <= max_edge）並依清晰度智慧抽幀。"""
+    started = time.perf_counter()
     output_dir.mkdir(parents=True, exist_ok=True)
     if not input_images:
         return []
@@ -108,6 +113,8 @@ def normalize_and_select_frames(
         for p, sharp, bright in picked:
             selected_records.append((sess, p, sharp, bright))
 
+    scoring_ms = (time.perf_counter() - started) * 1000
+    write_started = time.perf_counter()
     results: list[FrameInfo] = []
     for idx, (sess, src_path, sharp, bright) in enumerate(selected_records):
         with Image.open(src_path) as im:
@@ -133,4 +140,13 @@ def normalize_and_select_frames(
                 height=h,
             )
         )
+    write_ms = (time.perf_counter() - write_started) * 1000
+    logger.info(
+        "Frame preprocessing timing input=%d selected=%d decode_score_ms=%.2f output_ms=%.2f total_ms=%.2f",
+        len(input_images),
+        len(results),
+        scoring_ms,
+        write_ms,
+        (time.perf_counter() - started) * 1000,
+    )
     return results

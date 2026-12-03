@@ -96,9 +96,11 @@ data class ItemStatusResponse(
     val item_id: String,
     val item_status: String,
     val quality_score: Double? = null,
+    val render_mode: String? = null,
     val job: JobStatusDto? = null,
     val retake_count: Int = 0,
     val retake_guides: List<RetakeGuideDto> = emptyList(),
+    val preview_ready: Boolean = false,
 )
 
 @Serializable
@@ -141,6 +143,7 @@ data class ItemDto(
     val quality_score: Double? = null,
     val render_mode: String? = null,
     val retake_count: Int = 0,
+    val photos: List<String> = emptyList(),
     val caption: String? = null,
     val brand_text: String? = null,
     val storage_slot: String? = null,
@@ -178,6 +181,8 @@ data class SearchResponseDto(
     val items: List<ItemDto>,
     val other_possible: List<ItemDto> = emptyList(),
     val next_question: NarrowQuestionDto? = null,
+    val query_features: List<String> = emptyList(),
+    val extracted_keywords: List<String> = emptyList(),
     val total_candidates: Int = 0,
     val can_back: Boolean = false,
 )

@@ -7,7 +7,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 from sklearn.cluster import KMeans
 from sqlmodel import Session, select
@@ -15,6 +15,7 @@ from sqlmodel import Session, select
 from app.config import get_settings
 from app.db import upsert_item_fts
 from app.models import Item, ItemEmbedding, Location
+from app.search.vocabulary import CATEGORY_ALIASES, SUBCATEGORY_ALIASES, aliases_for_subcategory
 from app.search.embeddings import get_embedder, vec_to_blob
 from app.worker.segment import blur_sensitive_image, get_ocr_engine, segment_image
 
@@ -35,7 +36,7 @@ SUBCATEGORIES: dict[str, list[str]] = {
     "皮夾證件": ["長夾", "短夾", "零錢包", "悠遊卡套", "學生證", "身分證件"],
     "3C電子": ["手機", "藍牙耳機", "行動電源", "充電器", "鍵盤滑鼠", "智慧手錶"],
     "鑰匙吊飾": ["家用鑰匙", "機車鑰匙", "汽車遙控鑰匙", "娃娃吊飾"],
-    "水壺雨傘": ["保溫杯", "透明水壺", "摺疊傘", "長柄傘"],
+    "水壺雨傘": ["保溫杯", "馬克杯", "杯子", "水杯", "隨行杯", "透明水壺", "摺疊傘", "長柄傘"],
     "服飾配件": ["帽子", "眼鏡", "外套", "圍巾手套", "手錶飾品"],
     "文具書籍": ["筆記本", "課本書籍", "鉛筆盒", "計算機"],
     "運動玩具": ["球具手套", "玩具模型", "球類", "飛盤滑板"],
@@ -75,8 +76,8 @@ _PII_KEYWORDS = ("身分證", "身份證", "健保卡", "信用卡", "金融卡"
 
 
 class ItemFeaturesSchema(BaseModel):
-    category: str = Field(description="主要類別，必須為包袋、皮夾證件、3C電子、鑰匙吊飾、水壺雨傘、服飾配件、文具書籍、運動玩具、其他之一")
-    subcategory: str = Field(description="具體物品子類別（繁體中文）")
+    category: str = Field(description="依物品本身外觀判斷；必須為包袋、皮夾證件、3C電子、鑰匙吊飾、水壺雨傘、服飾配件、文具書籍、運動玩具、其他之一")
+    subcategory: str = Field(description="具體物品子類別（繁體中文）；無法辨識時填空字串，不可猜測")
     colors: list[str] = Field(description="1 到 2 個主要顏色（繁體中文，如黑色、紅色）")
     material: str = Field(description="主要材質（皮革、帆布尼龍、金屬、塑膠矽膠、玻璃陶瓷、布料毛絨、紙質、其他之一）")
     brand_text: str | None = Field(default=None, description="物品上清晰可見的品牌名稱或印刷字樣")
@@ -89,6 +90,10 @@ class ItemFeaturesSchema(BaseModel):
 
 
 def _crop_foreground_on_neutral(rgb: np.ndarray, mask: np.ndarray, size: int = 448) -> Image.Image:
+    if mask.shape[:2] != rgb.shape[:2]:
+        raise ValueError(
+            f"影像與前景遮罩尺寸不一致：image={rgb.shape[:2]} mask={mask.shape[:2]}"
+        )
     fg = mask >= 128
     out = rgb.copy()
     out[~fg] = 245
@@ -195,8 +200,9 @@ def _gemini_extract(crops_blurred: list[Image.Image], ocr_hint: str) -> dict[str
 
         client = genai.Client(api_key=settings.GEMINI_API_KEY)
         prompt = (
-            "你是失物招領系統管理 AI。請觀察這組去背後的失物多角度照片（敏感區域已事先模糊），"
-            "輸出嚴格符合 schema 的繁體中文結構化屬性。"
+            "你是失物招領系統的物品分類 AI。只根據物品本身可見的形狀、顏色與材質判斷，"
+            "不要把背景或拍攝道具當成物品特徵；不確定的子類別請留空，不要猜品牌或型號。"
+            "照片背景已去除，敏感區域已事先模糊。輸出嚴格符合 schema 的繁體中文結構化屬性。"
             f"{f'（OCR參考文字，若涉個資切勿填入公開欄位：{ocr_hint[:120]}）' if ocr_hint else ''}"
         )
         contents: list[Any] = [prompt]
@@ -211,20 +217,41 @@ def _gemini_extract(crops_blurred: list[Image.Image], ocr_hint: str) -> dict[str
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=ItemFeaturesSchema,
-                temperature=0.2,
+                temperature=0.1,
             ),
         )
         if not resp.text:
             return None
         parsed = ItemFeaturesSchema.model_validate_json(resp.text)
         data = parsed.model_dump()
+        data["category"] = CATEGORY_ALIASES.get(data["category"], data["category"])
         if data["category"] not in CATEGORIES:
-            data["category"] = "其他"
+            data["category"] = None
         if data["material"] not in MATERIALS:
             data["material"] = "其他"
+        raw_subcategory = str(data.get("subcategory") or "").strip()
+        data["subcategory"] = SUBCATEGORY_ALIASES.get(raw_subcategory, raw_subcategory) or None
+        if data["subcategory"] not in SUBCATEGORIES.get(data["category"], []):
+            data["subcategory"] = None
         return data
     except Exception:
         return None
+
+
+def _best_prompt_match(
+    scores: np.ndarray,
+    labels: list[str],
+    min_margin: float,
+) -> tuple[str | None, float]:
+    if len(labels) < 2:
+        return None, 0.0
+    mean_scores = np.asarray(scores).mean(axis=0)
+    if mean_scores.size != len(labels):
+        raise ValueError("分類分數數量必須與候選標籤數相同")
+    order = np.argsort(mean_scores)
+    best_idx = int(order[-1])
+    margin = float(mean_scores[best_idx] - mean_scores[int(order[-2])])
+    return (labels[best_idx] if margin >= min_margin else None), margin
 
 
 def _offline_clip_extract(
@@ -241,19 +268,28 @@ def _offline_clip_extract(
     cat_prompts = [f"這是一個{c}" for c in CATEGORIES]
     cat_vecs = embedder.encode_text(cat_prompts)
     cat_scores = img_vecs @ cat_vecs.T
-    cat_idx = int(np.argmax(cat_scores.mean(axis=0)))
-    category = CATEGORIES[cat_idx]
+    category, category_margin = _best_prompt_match(cat_scores, CATEGORIES, 0.02)
 
-    sub_list = SUBCATEGORIES.get(category, ["日常用品"])
-    sub_prompts = [f"這是一個{s}" for s in sub_list]
-    sub_vecs = embedder.encode_text(sub_prompts)
-    sub_idx = int(np.argmax((img_vecs @ sub_vecs.T).mean(axis=0)))
-    subcategory = sub_list[sub_idx]
+    subcategory: str | None = None
+    subcategory_margin = 0.0
+    if category is not None:
+        sub_list = SUBCATEGORIES.get(category, ["日常用品"])
+        sub_prompts = [f"這是一個{s}" for s in sub_list]
+        sub_vecs = embedder.encode_text(sub_prompts)
+        subcategory, subcategory_margin = _best_prompt_match(
+            img_vecs @ sub_vecs.T,
+            sub_list,
+            0.015,
+        )
 
     mat_prompts = [f"{m}材質的物品" for m in MATERIALS]
     mat_vecs = embedder.encode_text(mat_prompts)
-    mat_idx = int(np.argmax((img_vecs @ mat_vecs.T).mean(axis=0)))
-    material = MATERIALS[mat_idx]
+    material_candidate, material_margin = _best_prompt_match(
+        img_vecs @ mat_vecs.T,
+        MATERIALS,
+        0.015,
+    )
+    material = material_candidate or "其他"
 
     logo_vecs = embedder.encode_text(["外觀印有明顯品牌標誌或文字的物品", "表面素面無任何標誌與文字的物品"])
     has_logo = bool((mean_vec @ logo_vecs[0]) > (mean_vec @ logo_vecs[1]) or len(ocr_text.strip()) >= 3)
@@ -268,16 +304,48 @@ def _offline_clip_extract(
             brand_text = alpha_tokens[0][:30]
 
     color_str = "與".join(colors[:2]) if colors else "素色"
-    caption = f"{color_str}{material}{subcategory}（{category}）"
+    material_prefix = material if material_candidate is not None else ""
+    if category is None:
+        caption = f"{color_str}物品，AI分類待確認"
+    elif subcategory is None:
+        caption = f"{color_str}{material_prefix}{category}類物品，具體類型待確認"
+    else:
+        caption = f"{color_str}{material_prefix}{subcategory}（{category}）"
     if brand_text:
         caption += f"，表面可見 {brand_text}"
     if has_charm:
         caption += "，附掛吊飾/掛件"
     if is_sensitive:
-        caption = f"{color_str}{subcategory}（已隱藏敏感資訊）"
+        caption = (
+            f"{color_str}物品（分類待確認，已隱藏敏感資訊）"
+            if category is None or subcategory is None
+            else f"{color_str}{subcategory}（已隱藏敏感資訊）"
+        )
 
-    tags = list(dict.fromkeys([category, subcategory, *colors[:2], material] + ([brand_text] if brand_text else [])))
-    claim_hint = f"OCR原始辨識字樣：{ocr_text[:80]}" if ocr_text else f"主要色彩為 {color_str}，材質接近{material}"
+    if category is None:
+        tags = ["分類待確認", *colors[:2]]
+    elif subcategory is None:
+        tags = [category, "具體類型待確認", *colors[:2]]
+    else:
+        tags = [category, subcategory, *colors[:2]]
+    if material_candidate is not None:
+        tags.append(material)
+    if brand_text:
+        tags.append(brand_text)
+    if not is_sensitive and ocr_text:
+        for tok in ocr_text.split():
+            if len(tok) >= 2 and tok not in tags:
+                tags.append(tok[:24])
+    tags = list(dict.fromkeys(tags))
+    if ocr_text:
+        claim_hint = f"OCR原始辨識字樣：{ocr_text[:80]}"
+    elif category is None or subcategory is None or material_candidate is None:
+        claim_hint = (
+            f"AI分類信心不足：類別分差 {category_margin:.3f}，"
+            f"子類別分差 {subcategory_margin:.3f}，材質分差 {material_margin:.3f}"
+        )
+    else:
+        claim_hint = f"主要色彩為 {color_str}，材質接近{material}"
 
     return {
         "category": category,
@@ -292,6 +360,43 @@ def _offline_clip_extract(
         "caption": caption,
         "claim_hint": claim_hint,
     }
+
+
+def _enrich_search_tags(data: dict[str, Any]) -> dict[str, Any]:
+    category = data.get("category")
+    subcategory = data.get("subcategory")
+    if category not in CATEGORIES:
+        category = None
+        subcategory = None
+    elif subcategory not in SUBCATEGORIES.get(category, []):
+        subcategory = None
+
+    tags = [
+        str(tag).strip()
+        for tag in data.get("tags", [])
+        if isinstance(tag, str) and tag.strip()
+    ]
+    known_subcategories = {
+        candidate
+        for candidates in SUBCATEGORIES.values()
+        for candidate in candidates
+    }
+    tags = [
+        tag
+        for tag in tags
+        if tag not in known_subcategories or tag == subcategory
+    ]
+    if category:
+        tags.append(category)
+    if subcategory:
+        tags.extend([subcategory, *aliases_for_subcategory(subcategory)])
+    tags.extend(data.get("colors", []))
+    if data.get("material"):
+        tags.append(data["material"])
+    data["category"] = category
+    data["subcategory"] = subcategory
+    data["tags"] = list(dict.fromkeys(tags))[:16]
+    return data
 
 
 def extract_item_features(
@@ -326,7 +431,7 @@ def extract_item_features(
 
     for p in sampled_paths:
         with Image.open(p) as im:
-            rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            rgb = np.asarray(ImageOps.exif_transpose(im).convert("RGB"), dtype=np.uint8)
         if masks and p.name in masks:
             m = masks[p.name]
         else:
@@ -349,11 +454,47 @@ def extract_item_features(
         if gemini_data["is_sensitive"]:
             gemini_data["brand_text"] = None
         gemini_data["ocr_text"] = ocr_text
-        return gemini_data
+        return _enrich_search_tags(gemini_data)
 
     offline = _offline_clip_extract(clean_crops, colors, ocr_text, is_sensitive)
     offline["ocr_text"] = ocr_text
-    return offline
+    return _enrich_search_tags(offline)
+
+
+_SENTINEL_TAGS = {"分類待確認", "具體類型待確認", "其他", "日常用品"}
+
+
+def extract_keywords_from_image(
+    rgb: np.ndarray,
+    mask: np.ndarray,
+) -> dict[str, Any]:
+    """使用本地 AI（去背裁切 + DirectML Chinese-CLIP + DirectML RapidOCR + LAB 主色）從搜尋圖片自動萃取檢索關鍵字。"""
+    crop = _crop_foreground_on_neutral(rgb, mask)
+    ocr_text, is_sensitive = detect_ocr_and_pii([np.asarray(crop)])
+    colors = extract_dominant_colors([rgb], [mask], top_k=2)
+    raw = _offline_clip_extract([crop], colors, ocr_text, is_sensitive)
+    raw["ocr_text"] = "" if is_sensitive else ocr_text
+    enriched = _enrich_search_tags(raw)
+
+    keywords: list[str] = []
+    for cand in [
+        enriched.get("category"),
+        enriched.get("subcategory"),
+        *(enriched.get("colors") or []),
+        enriched.get("material"),
+        enriched.get("brand_text"),
+        *(enriched.get("tags") or []),
+    ]:
+        if isinstance(cand, str):
+            val = cand.strip()
+            if val and val not in _SENTINEL_TAGS and val not in keywords:
+                keywords.append(val)
+    keywords = keywords[:10]
+    return {
+        "keywords": keywords,
+        "query_text": " ".join(keywords),
+        "features": enriched,
+    }
 
 
 def save_item_embeddings_and_fts(
@@ -369,7 +510,7 @@ def save_item_embeddings_and_fts(
     for i in idxs:
         p = image_paths[int(i)]
         with Image.open(p) as im:
-            rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            rgb = np.asarray(ImageOps.exif_transpose(im).convert("RGB"), dtype=np.uint8)
         m = masks[p.name] if masks and p.name in masks else np.full(rgb.shape[:2], 255, dtype=np.uint8)
         if item.is_sensitive:
             rgb = blur_sensitive_image(rgb, m)

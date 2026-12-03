@@ -55,6 +55,11 @@ def _serialize_item(item: Item, is_admin: bool) -> dict[str, Any]:
         "quality_score": item.quality_score,
         "render_mode": item.render_mode,
         "retake_count": item.retake_count,
+        "photos": (
+            (item.metrics_json or {}).get("photo_files") or ["photo.png"]
+            if item.render_mode == "photo"
+            else []
+        ),
     }
     if is_admin:
         data["storage_slot"] = item.storage_slot
@@ -97,7 +102,7 @@ async def upload_frame(
     item = db.get(Item, item_id)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到物品")
-    if item.status not in {"draft", "needs_retake"}:
+    if item.status not in {"draft", "needs_retake", "failed"}:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="目前狀態不允許上傳照片",
@@ -186,10 +191,15 @@ def submit_item(
     item = db.get(Item, item_id)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到物品")
-    if item.status not in {"draft", "needs_retake"}:
+    if item.status not in {"draft", "needs_retake", "failed"}:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="物品已送出處理或不可重複送出",
+        )
+    if item.status == "needs_retake" and item.retake_count >= 2:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="已達補拍次數上限，請改用照片模式上架",
         )
 
     frames = db.exec(select(ItemFrame).where(ItemFrame.item_id == item_id)).all()
@@ -198,6 +208,13 @@ def submit_item(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="至少需上傳一張照片才能送出",
         )
+    if item.status == "needs_retake":
+        expected_session = f"R{item.retake_count + 1}"
+        if not any(frame.session == expected_session for frame in frames):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="請先上傳本次補拍照片再送出",
+            )
 
     final_found_at = body.found_at if body.found_at is not None else item.found_at
     final_loc_id = body.location_id if body.location_id is not None else item.location_id
@@ -209,6 +226,8 @@ def submit_item(
 
     item.found_at = final_found_at
     item.location_id = final_loc_id
+    if item.status == "needs_retake":
+        item.retake_count += 1
     if body.storage_slot is not None:
         item.storage_slot = body.storage_slot
     if body.notes is not None:
@@ -217,7 +236,7 @@ def submit_item(
     item.updated_at = utcnow()
     db.add(item)
 
-    job = Job(item_id=item_id, type="process", status="queued", step="queued", progress=0)
+    job = Job(item_id=item_id, type="photo", status="queued", step="queued", progress=0)
     db.add(job)
     db.commit()
     db.refresh(job)
@@ -287,6 +306,7 @@ def get_item_status(
         "item_id": item.id,
         "item_status": item.status,
         "quality_score": item.quality_score,
+        "render_mode": item.render_mode,
         "job": {
             "id": job.id,
             "status": job.status,
@@ -301,6 +321,16 @@ def get_item_status(
         res["retake_count"] = item.retake_count
         res["retake_guides"] = item.retake_guides
         res["metrics_json"] = item.metrics_json
+        if job is not None:
+            preview_path = (
+                get_settings().items_dir
+                / item_id
+                / "previews"
+                / f"{job.id}.jpg"
+            )
+            res["preview_ready"] = preview_path.is_file()
+        else:
+            res["preview_ready"] = False
     return res
 
 
@@ -324,15 +354,11 @@ def start_retake(
             detail="已達補拍次數上限（最多 2 次）",
         )
 
-    item.retake_count += 1
-    item.updated_at = utcnow()
-    db.add(item)
-    db.commit()
-    db.refresh(item)
+    next_retake_count = item.retake_count + 1
     return {
         "item_id": item.id,
-        "session": f"R{item.retake_count}",
-        "retake_count": item.retake_count,
+        "session": f"R{next_retake_count}",
+        "retake_count": next_retake_count,
         "retake_guides": item.retake_guides,
         "found_at": item.found_at.isoformat() if item.found_at else None,
         "location_id": item.location_id,

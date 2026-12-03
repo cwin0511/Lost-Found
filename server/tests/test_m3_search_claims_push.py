@@ -3,11 +3,12 @@ from io import BytesIO
 import numpy as np
 from PIL import Image, ImageDraw
 from fastapi.testclient import TestClient
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.db import get_engine, upsert_item_fts
 from app.models import Item, ItemEmbedding, Location
 from app.search.embeddings import vec_to_blob
+from app.search.engine import parse_query_cues
 from app.worker.features import detect_ocr_and_pii
 from app.worker.segment import blur_sensitive_image
 from tests.conftest import login_token
@@ -135,6 +136,53 @@ def test_search_two_char_chinese_and_trigram_and_privacy(client: TestClient, mon
     loc_ids = {x["id"] for x in r_loc.json()["items"] + r_loc.json()["other_possible"]}
     assert "item-wallet" in loc_ids
     assert "item-umbrella" not in loc_ids
+
+    cues = parse_query_cues("黑色保溫瓶")
+    assert cues["categories"] == ["水壺雨傘"]
+    assert cues["subcategories"] == ["保溫杯"]
+    assert cues["colors"] == ["黑色"]
+    assert parse_query_cues("杯")["subcategories"] == []
+
+
+def test_progressive_search_uses_keyword_features_and_validates_buttons(client: TestClient, monkeypatch):
+    import app.api.search as search_api
+
+    _seed_searchable_items()
+    with Session(get_engine()) as db:
+        candidates = db.exec(select(Item).where(Item.status == "available")).all()
+    monkeypatch.setattr(
+        search_api,
+        "rank_items_hybrid",
+        lambda *_args, **_kwargs: [(item, 0.75) for item in candidates],
+    )
+
+    owner_tok = login_token(client, "owner", "OwnerPass!123")["access_token"]
+    headers = {"Authorization": f"Bearer {owner_tok}"}
+    r_query = client.post(
+        "/api/search",
+        headers=headers,
+        json={"query": "黑色保溫瓶"},
+    )
+    assert r_query.status_code == 200
+    data = r_query.json()
+    assert data["query_features"] == ["保溫杯", "黑色"]
+    question = data["next_question"]
+    assert question is not None
+    assert question["attribute"] not in {"category", "subcategory", "primary_color"}
+
+    bad_answer = client.post(
+        f"/api/search/{data['session_id']}/answer",
+        headers=headers,
+        json={"attribute": question["attribute"], "answer": "不是按鈕上的選項"},
+    )
+    assert bad_answer.status_code == 409
+    accepted_answer = client.post(
+        f"/api/search/{data['session_id']}/answer",
+        headers=headers,
+        json={"attribute": question["attribute"], "answer": question["options"][0]},
+    )
+    assert accepted_answer.status_code == 200
+    assert accepted_answer.json()["query_features"] == ["保溫杯", "黑色"]
 
 
 def test_narrowing_uncertainty_back_and_stop_condition(client: TestClient, monkeypatch):

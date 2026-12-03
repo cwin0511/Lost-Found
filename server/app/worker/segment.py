@@ -1,19 +1,23 @@
 from __future__ import annotations
 
+import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.config import get_settings
 
+logger = logging.getLogger(__name__)
 _SESSION_CACHE: dict[str, Any] = {}
 _OCR_ENGINE: Any | None = None
 _OCR_PROVIDER: str = "uninitialized"
 _OPENCL_READY: bool = False
+_OPENCL_FALLBACK_WARNED: set[str] = set()
 
 try:
     if cv2.ocl.haveOpenCL():
@@ -31,10 +35,49 @@ def get_ocr_engine() -> Any:
         try:
             _OCR_ENGINE = RapidOCR(det_use_dml=True, cls_use_dml=True, rec_use_dml=True)
             _OCR_PROVIDER = "DmlExecutionProvider"
-        except Exception:
+            logger.info("RapidOCR initialized with DirectML requested for detector/classifier/recognizer")
+        except Exception as exc:
             _OCR_ENGINE = RapidOCR()
             _OCR_PROVIDER = "CPUExecutionProvider"
+            logger.warning(
+                "RapidOCR DirectML initialization failed (%s): %s; using CPU",
+                type(exc).__name__,
+                exc,
+            )
     return _OCR_ENGINE
+
+
+def _session_providers(session: Any) -> list[str]:
+    inner_session = getattr(session, "inner_session", None)
+    get_providers = getattr(inner_session, "get_providers", None)
+    return list(get_providers()) if callable(get_providers) else []
+
+
+def _record_timing(timings_ms: dict[str, float] | None, name: str, elapsed_ms: float) -> None:
+    if timings_ms is not None:
+        timings_ms[name] = timings_ms.get(name, 0.0) + elapsed_ms
+
+
+def get_image_backend_status(
+    opencl_operations_used: set[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "opencv_opencl_device": get_opencl_status(),
+        "opencv_umat_operations": sorted(opencl_operations_used or ()),
+        "rembg_session_providers": {
+            name: _session_providers(session) for name, session in _SESSION_CACHE.items()
+        },
+        "ocr_provider_requested": _OCR_PROVIDER,
+        "colmap_sift_matching": "not run",
+    }
+
+
+def _record_opencl_operation(
+    operation: str,
+    opencl_operations_used: set[str] | None,
+) -> None:
+    if opencl_operations_used is not None:
+        opencl_operations_used.add(operation)
 
 
 def get_opencl_status() -> str:
@@ -44,6 +87,76 @@ def get_opencl_status() -> str:
         return cv2.ocl.Device.getDefault().name() or "OpenCL"
     except Exception:
         return "OpenCL"
+
+
+def _gaussian_blur(
+    image: np.ndarray,
+    kernel_size: tuple[int, int],
+    sigma_x: float,
+    opencl_operations_used: set[str] | None = None,
+) -> np.ndarray:
+    started = time.perf_counter()
+    backend = "CPU"
+    try:
+        if (
+            _OPENCL_READY
+            and "GaussianBlur" not in _OPENCL_FALLBACK_WARNED
+            and image.shape[0] * image.shape[1] >= 512 * 512
+            and min(kernel_size) >= 51
+        ):
+            try:
+                result = cv2.GaussianBlur(cv2.UMat(image), kernel_size, sigmaX=sigma_x)
+                _record_opencl_operation("GaussianBlur", opencl_operations_used)
+                backend = f"OpenCL:{get_opencl_status()}"
+                return result.get() if isinstance(result, cv2.UMat) else np.asarray(result)
+            except cv2.error as exc:
+                logger.warning("OpenCL GaussianBlur unavailable; using CPU: %s", exc)
+                _OPENCL_FALLBACK_WARNED.add("GaussianBlur")
+        return cv2.GaussianBlur(image, kernel_size, sigmaX=sigma_x)
+    finally:
+        logger.debug(
+            "Gaussian blur timing kernel=%s backend=%s elapsed_ms=%.2f",
+            kernel_size,
+            backend,
+            (time.perf_counter() - started) * 1000,
+        )
+
+
+def _sobel_magnitude(
+    rgb: np.ndarray,
+    opencl_operations_used: set[str] | None = None,
+) -> np.ndarray:
+    started = time.perf_counter()
+    backend = "CPU"
+    try:
+        if (
+            _OPENCL_READY
+            and "Sobel" not in _OPENCL_FALLBACK_WARNED
+            and rgb.shape[0] * rgb.shape[1] >= 512 * 512
+        ):
+            try:
+                gpu_rgb = cv2.UMat(rgb)
+                gray = cv2.cvtColor(gpu_rgb, cv2.COLOR_RGB2GRAY)
+                grad_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+                grad_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+                magnitude = cv2.magnitude(grad_x, grad_y)
+                _record_opencl_operation("Sobel", opencl_operations_used)
+                backend = f"OpenCL:{get_opencl_status()}"
+                return magnitude.get()
+            except cv2.error as exc:
+                logger.warning("OpenCL Sobel unavailable; using CPU: %s", exc)
+                _OPENCL_FALLBACK_WARNED.add("Sobel")
+
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        grad_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        grad_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        return cv2.magnitude(grad_x, grad_y)
+    finally:
+        logger.debug(
+            "Sobel timing backend=%s elapsed_ms=%.2f",
+            backend,
+            (time.perf_counter() - started) * 1000,
+        )
 
 
 def ensure_u2net_home() -> Path:
@@ -59,9 +172,14 @@ def get_rembg_session(model_name: str = "isnet-general-use") -> Any:
     if model_name not in _SESSION_CACHE:
         from rembg import new_session
 
-        _SESSION_CACHE[model_name] = new_session(
+        session = new_session(
             model_name,
             providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+        )
+        _SESSION_CACHE[model_name] = session
+        logger.info(
+            "rembg ONNX session providers (available/order, not per-node placement): %s",
+            _session_providers(session),
         )
     return _SESSION_CACHE[model_name]
 
@@ -146,19 +264,43 @@ def clean_foreground_mask(alpha: np.ndarray) -> np.ndarray:
 def segment_image(
     image_path: Path,
     model_name: str = "isnet-general-use",
+    timings_ms: dict[str, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """去背並回傳 (rgb_uint8, mask_uint8[0|255])。"""
     from rembg import remove
 
+    decode_started = time.perf_counter()
     with Image.open(image_path) as im:
-        rgb_pil = im.convert("RGB")
+        rgb_pil = ImageOps.exif_transpose(im).convert("RGB")
         rgb = np.asarray(rgb_pil, dtype=np.uint8)
+        decode_ms = (time.perf_counter() - decode_started) * 1000
+        _record_timing(timings_ms, "image_decode_ms", decode_ms)
+
+        session_started = time.perf_counter()
         sess = get_rembg_session(model_name)
+        session_ms = (time.perf_counter() - session_started) * 1000
+        _record_timing(timings_ms, "rembg_session_ms", session_ms)
+
+        inference_started = time.perf_counter()
         rgba_pil = remove(rgb_pil, session=sess)
+        inference_ms = (time.perf_counter() - inference_started) * 1000
+        _record_timing(timings_ms, "rembg_inference_ms", inference_ms)
         rgba = np.asarray(rgba_pil, dtype=np.uint8)
 
+    cleanup_started = time.perf_counter()
     alpha = rgba[:, :, 3] if rgba.shape[2] == 4 else np.full(rgb.shape[:2], 255, dtype=np.uint8)
     mask = clean_foreground_mask(alpha)
+    cleanup_ms = (time.perf_counter() - cleanup_started) * 1000
+    _record_timing(timings_ms, "mask_cleanup_ms", cleanup_ms)
+    logger.debug(
+        "Image segmentation timing size=%dx%d decode_ms=%.2f session_ms=%.2f inference_ms=%.2f mask_cleanup_ms=%.2f",
+        rgb.shape[1],
+        rgb.shape[0],
+        decode_ms,
+        session_ms,
+        inference_ms,
+        cleanup_ms,
+    )
     return rgb, mask
 
 
@@ -207,6 +349,7 @@ def make_edge_extended_texture_image(
     rgb: np.ndarray,
     mask: np.ndarray,
     out_path: Path,
+    opencl_operations_used: set[str] | None = None,
 ) -> None:
     """為 TextureMesh 產生無零亮度背景的專用影像：將最近前景色彩平滑向外延展至背景並限制在 [16, 245]，消除接縫勻光除以零溢位。"""
     from scipy.ndimage import distance_transform_edt
@@ -221,20 +364,31 @@ def make_edge_extended_texture_image(
 
     indices = distance_transform_edt(~fg, return_distances=False, return_indices=True)
     extended = rgb[indices[0], indices[1]]
-    blurred_bg = cv2.GaussianBlur(extended, (15, 15), sigmaX=5.0)
+    blurred_bg = _gaussian_blur(
+        extended,
+        (15, 15),
+        sigma_x=5.0,
+        opencl_operations_used=opencl_operations_used,
+    )
     blurred_bg = np.clip(blurred_bg, 16, 245).astype(np.uint8)
     out = blurred_bg.copy()
     out[fg] = np.clip(rgb[fg], 16, 255).astype(np.uint8)
     Image.fromarray(out, mode="RGB").save(out_path, format="JPEG", quality=95)
 
 
-def blur_sensitive_image(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
+def blur_sensitive_image(
+    rgb: np.ndarray,
+    mask: np.ndarray,
+    timings_ms: dict[str, float] | None = None,
+    opencl_operations_used: set[str] | None = None,
+) -> np.ndarray:
     """針對敏感物件偵測 OCR 文字方塊與高對比條碼區塊並進行強力高斯模糊，避免個資外洩。"""
     fg = (mask >= 128).astype(np.uint8)
     if fg.sum() == 0:
         return rgb.copy()
 
     text_mask = np.zeros(rgb.shape[:2], dtype=np.uint8)
+    ocr_started = time.perf_counter()
     try:
         ocr = get_ocr_engine()
         res, _ = ocr(rgb)
@@ -242,24 +396,58 @@ def blur_sensitive_image(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
             for item in res:
                 box = np.asarray(item[0], dtype=np.int32)
                 cv2.fillPoly(text_mask, [box], 255)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(
+            "Sensitive OCR failed (%s); continuing with edge-based text detection",
+            type(exc).__name__,
+        )
+    finally:
+        _record_timing(
+            timings_ms,
+            "sensitive_ocr_ms",
+            (time.perf_counter() - ocr_started) * 1000,
+        )
+        logger.debug(
+            "Sensitive OCR timing provider_requested=%s elapsed_ms=%.2f",
+            _OCR_PROVIDER,
+            (time.perf_counter() - ocr_started) * 1000,
+        )
 
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    grad_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    grad_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    mag = np.hypot(grad_x, grad_y)
+    sobel_started = time.perf_counter()
+    mag = _sobel_magnitude(rgb, opencl_operations_used=opencl_operations_used)
+    _record_timing(
+        timings_ms,
+        "sensitive_sobel_ms",
+        (time.perf_counter() - sobel_started) * 1000,
+    )
     high_freq = ((mag > 45.0) & (fg > 0)).astype(np.uint8) * 255
 
     k_rect = cv2.getStructuringElement(cv2.MORPH_RECT, (29, 13))
+    morphology_started = time.perf_counter()
     text_regions = cv2.dilate(cv2.bitwise_or(text_mask, high_freq), k_rect)
     if int((text_regions > 0).sum()) < int(fg.sum() * 0.05):
         ys, xs = np.where(fg > 0)
         y0, y1 = int(np.percentile(ys, 20)), int(np.percentile(ys, 80))
         x0, x1 = int(np.percentile(xs, 20)), int(np.percentile(xs, 80))
         text_regions[y0:y1, x0:x1] = 255
+    _record_timing(
+        timings_ms,
+        "sensitive_mask_processing_ms",
+        (time.perf_counter() - morphology_started) * 1000,
+    )
 
-    blurred = cv2.GaussianBlur(rgb, (51, 51), sigmaX=18)
+    blur_started = time.perf_counter()
+    blurred = _gaussian_blur(
+        rgb,
+        (51, 51),
+        sigma_x=18,
+        opencl_operations_used=opencl_operations_used,
+    )
+    _record_timing(
+        timings_ms,
+        "sensitive_gaussian_blur_ms",
+        (time.perf_counter() - blur_started) * 1000,
+    )
     out = rgb.copy()
     apply_mask = (text_regions > 0) & (fg > 0)
     out[apply_mask] = blurred[apply_mask]

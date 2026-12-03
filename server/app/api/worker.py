@@ -174,8 +174,8 @@ def submit_job_result(
             notify_all_admins(
                 db,
                 "item_ready",
-                "物品 3D 模型已完成上架",
-                f"「{label}」已通過品質門檻並完成特徵分析。",
+                "物品照片已完成上架",
+                f"「{label}」的多角度照片已完成去背與特徵分析。",
                 {"item_id": item.id},
             )
             match_item_to_lost_reports(db, item)

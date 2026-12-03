@@ -2,5 +2,6 @@
 <paths>
     <cache-path name="apk_cache" path="updates/" />
     <cache-path name="glb_cache" path="models/" />
+    <cache-path name="search_cache" path="search/" />
     <files-path name="scan_frames" path="scans/" />
 </paths>

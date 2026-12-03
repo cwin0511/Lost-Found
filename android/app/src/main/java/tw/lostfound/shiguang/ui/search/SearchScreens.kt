@@ -1,5 +1,7 @@
 package tw.lostfound.shiguang.ui.search
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.ImageSearch
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.QuestionAnswer
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
@@ -29,6 +32,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -156,10 +162,40 @@ fun SearchScreen(
     var showSheet by remember { mutableStateOf(false) }
     var showOther by remember { mutableStateOf(false) }
 
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@rememberLauncherForActivityResult
         vm.searchByImage(bytes, query)
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val file = pendingCameraFile
+        if (ok && file != null && file.isFile) {
+            vm.searchByImage(file.readBytes(), query)
+        }
+    }
+
+    fun launchCameraSearch() {
+        val dir = File(ctx.cacheDir, "search").apply { mkdirs() }
+        val f = File(dir, "search_query.jpg")
+        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
+        pendingCameraFile = f
+        pendingCameraUri = uri
+        takePictureLauncher.launch(uri)
+    }
+
+    val camPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) launchCameraSearch()
+    }
+
+    LaunchedEffect(state?.session_id, state?.extracted_keywords) {
+        val kws = state?.extracted_keywords.orEmpty()
+        if (kws.isNotEmpty()) {
+            query = kws.joinToString(" ")
+        }
     }
 
     if (showSheet) {
@@ -187,10 +223,21 @@ fun SearchScreen(
                 }
 
                 if (q == null) {
-                    Text("已將範圍縮到最精準的 ${state?.items?.size ?: 0} 件候選物品！請直接點擊卡片查看 360° 3D 模型。")
+                    Text("目前有 ${state?.items?.size ?: 0} 件主要候選物品。點擊照片查看物品資訊。")
                     Button(onClick = { showSheet = false }, modifier = Modifier.fillMaxWidth()) { Text("查看結果") }
                 } else {
+                    if (state?.query_features.orEmpty().isNotEmpty()) {
+                        Text(
+                            "先依你輸入的線索比對：${state?.query_features.orEmpty().joinToString("、")}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Text(q.question, style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "以下是候選物品中最能縮小範圍的特徵，請選擇符合的一項；不確定也可以略過。",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -222,8 +269,17 @@ fun SearchScreen(
                     IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") }
                 },
                 actions = {
+                    IconButton(onClick = {
+                        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                            launchCameraSearch()
+                        } else {
+                            camPermLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                    }) {
+                        Icon(Icons.Default.PhotoCamera, contentDescription = "拍照搜圖")
+                    }
                     IconButton(onClick = { imagePicker.launch("image/*") }) {
-                        Icon(Icons.Default.ImageSearch, contentDescription = "以圖搜圖")
+                        Icon(Icons.Default.ImageSearch, contentDescription = "從相簿選圖")
                     }
                 },
             )
@@ -292,6 +348,24 @@ fun SearchScreen(
                 }
             }
 
+            val queryFeatures = state?.query_features.orEmpty()
+            if (queryFeatures.isNotEmpty()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        if (state?.extracted_keywords.orEmpty().isNotEmpty()) "本地 AI 已從圖片擷取關鍵字" else "已從關鍵字辨識的線索",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        queryFeatures.forEach { feature ->
+                            AssistChip(onClick = {}, label = { Text(feature) })
+                        }
+                    }
+                }
+            }
+
             if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             if (error != null) {
                 Text(error.orEmpty(), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
@@ -332,7 +406,6 @@ fun SearchScreen(
 
 @Composable
 private fun SearchItemCard(item: ItemDto, onClick: () -> Unit) {
-    val spinName = if (item.render_mode == "photo") "photo_spin.webp" else "spin.webp"
     ElevatedCard(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
         shape = RoundedCornerShape(16.dp),
@@ -340,7 +413,7 @@ private fun SearchItemCard(item: ItemDto, onClick: () -> Unit) {
         Column {
             Box(modifier = Modifier.fillMaxWidth().height(152.dp).background(Color(0xFFF1F5F9))) {
                 AsyncImage(
-                    model = "${PLACEHOLDER_BASE_URL}api/items/${item.id}/files/$spinName",
+                    model = "${PLACEHOLDER_BASE_URL}api/items/${item.id}/files/thumb.jpg",
                     contentDescription = item.subcategory ?: item.category,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),

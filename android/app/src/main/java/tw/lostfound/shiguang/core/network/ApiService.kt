@@ -2,6 +2,7 @@ package tw.lostfound.shiguang.core.network
 
 import okhttp3.MultipartBody
 import okhttp3.RequestBody
+import okhttp3.ResponseBody
 import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.Multipart
@@ -10,6 +11,7 @@ import retrofit2.http.PUT
 import retrofit2.http.Part
 import retrofit2.http.Path
 import retrofit2.http.Query
+import retrofit2.http.Streaming
 import tw.lostfound.shiguang.core.network.dto.*
 
 interface ApiService {
@@ -64,6 +66,10 @@ interface ApiService {
 
     @GET("api/items/{id}/status")
     suspend fun getItemStatus(@Path("id") itemId: String): ItemStatusResponse
+
+    @Streaming
+    @GET("api/items/{id}/preview")
+    suspend fun getQuickPhotoPreview(@Path("id") itemId: String): ResponseBody
 
     @POST("api/items/{id}/retake")
     suspend fun startRetake(@Path("id") itemId: String): StartRetakeResponse

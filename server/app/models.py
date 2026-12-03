@@ -30,7 +30,7 @@ class Location(SQLModel, table=True):
 class Item(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid4()), primary_key=True)
     status: str = Field(default="draft", index=True)
-    # draft | processing | needs_retake | available | claim_pending | returned | expired
+    # draft | processing | needs_retake | failed | available | claim_pending | returned | expired
     found_at: datetime | None = Field(default=None, index=True)
     location_id: int | None = Field(default=None, foreign_key="location.id", index=True)
     storage_slot: str | None = Field(default=None)

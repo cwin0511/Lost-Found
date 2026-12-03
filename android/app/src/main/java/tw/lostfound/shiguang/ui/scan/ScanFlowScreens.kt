@@ -38,8 +38,12 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -47,6 +51,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Camera
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FlipCameraAndroid
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -54,8 +59,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -69,18 +72,24 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.asFlow
 import androidx.lifecycle.viewModelScope
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.google.ar.core.ArCoreApk
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import tw.lostfound.shiguang.core.network.ApiService
@@ -113,8 +122,18 @@ class ScanViewModel @Inject constructor(
     private val _itemStatus = MutableStateFlow<ItemStatusResponse?>(null)
     val itemStatus = _itemStatus.asStateFlow()
 
+    private val _quickPreviewBitmap = MutableStateFlow<Bitmap?>(null)
+    val quickPreviewBitmap = _quickPreviewBitmap.asStateFlow()
+
+    private val _quickPreviewError = MutableStateFlow<String?>(null)
+    val quickPreviewError = _quickPreviewError.asStateFlow()
+
     private val _error = MutableStateFlow<String?>(null)
     val error = _error.asStateFlow()
+
+    private var quickPreviewItemId: String? = null
+    private var quickPreviewLoadingItemId: String? = null
+    private var quickPreviewJob: kotlinx.coroutines.Job? = null
 
     fun loadLocations() {
         viewModelScope.launch {
@@ -138,20 +157,21 @@ class ScanViewModel @Inject constructor(
         val manifest = File(dir, "frames.json")
         manifest.writeText(json.encodeToString(draftStore.frames.toList()))
 
-        val data = Data.Builder()
-            .putString(FrameUploadWorker.KEY_MANIFEST_PATH, manifest.absolutePath)
-            .putString(FrameUploadWorker.KEY_EXISTING_ITEM_ID, draftStore.retakeItemId ?: "")
-            .putString(FrameUploadWorker.KEY_FOUND_AT, foundAtIso)
-            .putInt(FrameUploadWorker.KEY_LOCATION_ID, locationId)
-            .putString(FrameUploadWorker.KEY_STORAGE_SLOT, storageSlot)
-            .putString(FrameUploadWorker.KEY_NOTES, notes)
-            .build()
+        val request = PersistedUploadRequest(
+            manifestPath = manifest.absolutePath,
+            existingItemId = draftStore.retakeItemId.orEmpty(),
+            foundAt = foundAtIso,
+            locationId = locationId,
+            storageSlot = storageSlot,
+            notes = notes,
+        )
 
         val req = OneTimeWorkRequestBuilder<FrameUploadWorker>()
-            .setInputData(data)
+            .setInputData(request.toWorkData())
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .build()
 
+        persistUploadRequest(context, req.id, request)
         WorkManager.getInstance(context).enqueueUniqueWork(
             "upload_${draftStore.draftId}",
             ExistingWorkPolicy.KEEP,
@@ -159,6 +179,36 @@ class ScanViewModel @Inject constructor(
         )
         return req.id.toString()
     }
+
+    fun retryUpload(context: Context, previousWorkId: UUID): String {
+        val previousFile = uploadRequestFile(context, previousWorkId)
+        check(previousFile.isFile) { "找不到可重試的上傳資料，請返回後重新送出。" }
+        val request = json.decodeFromString<PersistedUploadRequest>(previousFile.readText())
+        val req = OneTimeWorkRequestBuilder<FrameUploadWorker>()
+            .setInputData(request.toWorkData())
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .build()
+        persistUploadRequest(context, req.id, request)
+        WorkManager.getInstance(context).enqueue(req)
+        previousFile.delete()
+        return req.id.toString()
+    }
+
+    fun hasSavedUploadRequest(context: Context, workId: UUID): Boolean =
+        uploadRequestFile(context, workId).isFile
+
+    fun clearSavedUploadRequest(context: Context, workId: UUID) {
+        uploadRequestFile(context, workId).delete()
+    }
+
+    private fun persistUploadRequest(context: Context, workId: UUID, request: PersistedUploadRequest) {
+        val file = uploadRequestFile(context, workId)
+        file.parentFile?.mkdirs()
+        file.writeText(json.encodeToString(request))
+    }
+
+    private fun uploadRequestFile(context: Context, workId: UUID): File =
+        File(context.filesDir, "scans/upload_requests/$workId.json")
 
     private var pollJob: kotlinx.coroutines.Job? = null
 
@@ -179,13 +229,50 @@ class ScanViewModel @Inject constructor(
         }
     }
 
+    fun loadQuickPhotoPreview(itemId: String) {
+        if (quickPreviewItemId == itemId || quickPreviewLoadingItemId == itemId) return
+        quickPreviewJob?.cancel()
+        quickPreviewItemId = null
+        quickPreviewLoadingItemId = itemId
+        _quickPreviewBitmap.value = null
+        _quickPreviewError.value = null
+        quickPreviewJob = viewModelScope.launch {
+            try {
+                val bitmap = withContext(Dispatchers.IO) {
+                    api.getQuickPhotoPreview(itemId).use { body ->
+                        val bytes = body.bytes()
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            ?: error("無法解碼快速照片預覽")
+                    }
+                }
+                if (quickPreviewLoadingItemId == itemId) {
+                    _quickPreviewBitmap.value = bitmap
+                    quickPreviewItemId = itemId
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (quickPreviewLoadingItemId == itemId) {
+                    _quickPreviewError.value = e.localizedMessage ?: "快速照片預覽載入失敗"
+                }
+            } finally {
+                if (quickPreviewLoadingItemId == itemId) quickPreviewLoadingItemId = null
+            }
+        }
+    }
+
     fun clearItemStatus() {
         pollJob?.cancel()
+        quickPreviewJob?.cancel()
+        quickPreviewItemId = null
+        quickPreviewLoadingItemId = null
+        _quickPreviewBitmap.value = null
+        _quickPreviewError.value = null
         _itemStatus.value = null
         _error.value = null
     }
 
-    fun beginRetake(itemId: String, onReady: (String, List<Pair<Float, Float>>) -> Unit) {
+    fun beginRetake(itemId: String, onReady: (String) -> Unit) {
         viewModelScope.launch {
             _error.value = null
             runCatching { api.startRetake(itemId) }
@@ -198,11 +285,7 @@ class ScanViewModel @Inject constructor(
                     draftStore.retakeLocationId = resp.location_id
                     draftStore.retakeStorageSlot = resp.storage_slot
                     draftStore.retakeNotes = resp.notes
-                    val targets = resp.retake_guides.map {
-                        ((it.azimuth_deg ?: 0.0).toFloat()) to ((it.elevation_deg ?: 20.0).toFloat())
-                    }
-                    draftStore.retakeTargets = targets
-                    onReady(resp.session, targets)
+                    onReady(resp.session)
                 }
                 .onFailure { _error.value = "啟動補拍失敗：${it.message}" }
         }
@@ -221,6 +304,25 @@ class ScanViewModel @Inject constructor(
     }
 }
 
+@kotlinx.serialization.Serializable
+private data class PersistedUploadRequest(
+    val manifestPath: String,
+    val existingItemId: String,
+    val foundAt: String,
+    val locationId: Int,
+    val storageSlot: String,
+    val notes: String,
+) {
+    fun toWorkData(): Data = Data.Builder()
+        .putString(FrameUploadWorker.KEY_MANIFEST_PATH, manifestPath)
+        .putString(FrameUploadWorker.KEY_EXISTING_ITEM_ID, existingItemId)
+        .putString(FrameUploadWorker.KEY_FOUND_AT, foundAt)
+        .putInt(FrameUploadWorker.KEY_LOCATION_ID, locationId)
+        .putString(FrameUploadWorker.KEY_STORAGE_SLOT, storageSlot)
+        .putString(FrameUploadWorker.KEY_NOTES, notes)
+        .build()
+}
+
 private class LivePoseState {
     @Volatile var az: Float = 0f
     @Volatile var el: Float = 15f
@@ -231,8 +333,269 @@ private class LivePoseState {
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 @Composable
+fun PhotoCaptureScreen(
+    retakeMode: Boolean = false,
+    onBack: () -> Unit,
+    onFinishedCapture: () -> Unit,
+    vm: ScanViewModel = hiltViewModel(),
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
+    val ioExecutor = remember { Executors.newSingleThreadExecutor() }
+    val imageCapture = remember {
+        ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
+    }
+    val previewUseCase = remember { Preview.Builder().build() }
+    val previewView = remember(context) {
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FIT_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var cameraReady by remember { mutableStateOf(false) }
+    var capturing by remember { mutableStateOf(false) }
+    var captureError by remember { mutableStateOf<String?>(null) }
+    val captureSession = if (retakeMode) vm.draftStore.retakeSession else "A"
+    var capturedFrames by remember { mutableStateOf(emptyList<LocalCapturedFrame>()) }
+    val sessionFrames = capturedFrames
+        .filter { it.session == captureSession }
+        .sortedBy { it.idx }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasCameraPermission = granted
+        if (!granted) captureError = "需要相機權限才能拍攝物品照片"
+    }
+
+    LaunchedEffect(Unit) {
+        if (!retakeMode) vm.startFreshScan()
+        if (!hasCameraPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    DisposableEffect(hasCameraPermission, lifecycleOwner, previewView, imageCapture) {
+        var boundProvider: ProcessCameraProvider? = null
+        if (hasCameraPermission) {
+            val providerFuture = ProcessCameraProvider.getInstance(context)
+            providerFuture.addListener(
+                {
+                    try {
+                        val provider = providerFuture.get()
+                        previewUseCase.setSurfaceProvider(previewView.surfaceProvider)
+                        provider.unbindAll()
+                        provider.bindToLifecycle(
+                            lifecycleOwner,
+                            CameraSelector.DEFAULT_BACK_CAMERA,
+                            previewUseCase,
+                            imageCapture,
+                        )
+                        boundProvider = provider
+                        cameraReady = true
+                        captureError = null
+                    } catch (exception: Exception) {
+                        cameraReady = false
+                        captureError = "相機啟動失敗：${exception.localizedMessage ?: "請重試"}"
+                    }
+                },
+                mainExecutor,
+            )
+        } else {
+            cameraReady = false
+        }
+        onDispose {
+            cameraReady = false
+            boundProvider?.unbind(previewUseCase, imageCapture)
+        }
+    }
+
+    DisposableEffect(ioExecutor) {
+        onDispose { ioExecutor.shutdown() }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(if (retakeMode) "補拍物品照片" else "拍攝物品照片") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        Column(
+            modifier = Modifier.padding(padding).fillMaxSize().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                "至少拍 4 張、最多 6 張清晰照片。手機對準物品，慢慢轉動物品拍攝正面、背面與側面；避免遮擋、反光和晃動。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .background(Color.Black, RoundedCornerShape(16.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (hasCameraPermission) {
+                    AndroidView(
+                        factory = { previewView },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Text(
+                        "尚未取得相機權限",
+                        color = Color.White,
+                    )
+                }
+            }
+            Text(
+                "已拍 ${sessionFrames.size} / 6 張（至少 4 張）",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            LazyRow(
+                modifier = Modifier.fillMaxWidth().height(84.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(sessionFrames, key = { it.filePath }) { frame ->
+                    val thumbnail = remember(frame.filePath) {
+                        BitmapFactory.decodeFile(frame.filePath)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .width(72.dp)
+                            .fillMaxHeight()
+                            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp)),
+                    ) {
+                        if (thumbnail != null) {
+                            Image(
+                                bitmap = thumbnail.asImageBitmap(),
+                                contentDescription = "已拍攝照片",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                File(frame.filePath).delete()
+                                val updated = capturedFrames.filterNot { it.filePath == frame.filePath }
+                                vm.draftStore.frames = updated.toMutableList()
+                                capturedFrames = updated
+                            },
+                            modifier = Modifier.align(Alignment.TopEnd).size(28.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = "刪除照片",
+                                tint = Color.White,
+                            )
+                        }
+                    }
+                }
+            }
+            captureError?.let {
+                Text(it, color = MaterialTheme.colorScheme.error)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Button(
+                    onClick = {
+                        if (!hasCameraPermission) {
+                            permissionLauncher.launch(Manifest.permission.CAMERA)
+                        } else if (!cameraReady) {
+                            captureError = "相機尚未就緒，請稍候再試"
+                        } else if (!capturing && sessionFrames.size < 6) {
+                            capturing = true
+                            captureError = null
+                            val nextIndex = (sessionFrames.maxOfOrNull { it.idx } ?: -1) + 1
+                            val dir = File(
+                                context.filesDir,
+                                "scans/${vm.draftStore.draftId}",
+                            ).apply { mkdirs() }
+                            val photoFile = File(
+                                dir,
+                                "${captureSession}_${nextIndex.toString().padStart(3, '0')}.jpg",
+                            )
+                            imageCapture.takePicture(
+                                ImageCapture.OutputFileOptions.Builder(photoFile).build(),
+                                ioExecutor,
+                                object : ImageCapture.OnImageSavedCallback {
+                                    override fun onImageSaved(
+                                        outputFileResults: ImageCapture.OutputFileResults,
+                                    ) {
+                                        try {
+                                            downscaleJpegInPlace(photoFile, maxEdge = 3000)
+                                            Handler(Looper.getMainLooper()).post {
+                                                val frame = LocalCapturedFrame(
+                                                    idx = nextIndex,
+                                                    session = captureSession,
+                                                    filePath = photoFile.absolutePath,
+                                                    azimuthDeg = 0f,
+                                                    elevationDeg = 15f,
+                                                    arPosition = null,
+                                                )
+                                                val updated = vm.draftStore.frames + frame
+                                                vm.draftStore.frames = updated.toMutableList()
+                                                capturedFrames = updated
+                                                capturing = false
+                                            }
+                                        } catch (exception: Exception) {
+                                            Handler(Looper.getMainLooper()).post {
+                                                capturing = false
+                                                captureError = "照片處理失敗：${exception.localizedMessage ?: "請重拍"}"
+                                            }
+                                        }
+                                    }
+
+                                    override fun onError(exception: ImageCaptureException) {
+                                        Handler(Looper.getMainLooper()).post {
+                                            capturing = false
+                                            captureError = "拍照失敗：${exception.localizedMessage ?: "請重試"}"
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    },
+                    enabled = !capturing && sessionFrames.size < 6,
+                    modifier = Modifier.weight(1f).height(52.dp),
+                ) {
+                    Icon(Icons.Default.Camera, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (capturing) "拍攝中…" else if (sessionFrames.size >= 6) "已達 6 張上限" else "拍攝照片")
+                }
+                Button(
+                    onClick = onFinishedCapture,
+                    enabled = sessionFrames.size >= 4 && !capturing,
+                    modifier = Modifier.weight(1f).height(52.dp),
+                ) {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("確認 ${sessionFrames.size} 張")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+@OptIn(ExperimentalMaterial3Api::class)
+@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 fun CaptureScreen(
     retakeMode: Boolean = false,
     onBack: () -> Unit,
@@ -260,13 +623,6 @@ fun CaptureScreen(
         }
     }
 
-    val tracker = remember(retakeMode) {
-        SphericalCoverageTracker(
-            retakeMode = retakeMode,
-            retakeSession = vm.draftStore.retakeSession,
-            targetSectors = vm.draftStore.retakeTargets,
-        )
-    }
     val fastSelector = remember { FastScanSelector() }
     val livePose = remember { LivePoseState() }
     val seqA = remember { AtomicInteger(0) }
@@ -357,13 +713,11 @@ fun CaptureScreen(
         }
     }
 
-    fun takeFrame(bucket: RingBucket?) {
+    fun takeFrame() {
         val sess = if (currentPhase == CapturePhase.RETAKE) vm.draftStore.retakeSession else currentPhase.sessionCode
         val idx = vm.draftStore.frames.count { it.session == sess }
         val dir = File(ctx.filesDir, "scans/${vm.draftStore.draftId}").apply { mkdirs() }
         val outFile = File(dir, "${sess}_${idx.toString().padStart(3, '0')}.jpg")
-        val now = System.currentTimeMillis()
-        tracker.markCaptured(bucket, azimuthDeg, elevationDeg, now)
         phaseProgressTick++
 
         val outputOpts = ImageCapture.OutputFileOptions.Builder(outFile).build()
@@ -392,28 +746,6 @@ fun CaptureScreen(
         )
     }
 
-    // Auto shutter loop ONLY in retake mode
-    LaunchedEffect(retakeMode, azimuthDeg, elevationDeg, sharpness, brightness, currentPhase, showFlipDialog) {
-        if (!retakeMode || !hasCamPerm || showFlipDialog) return@LaunchedEffect
-        val bucket = tracker.shouldAutoTrigger(
-            phase = currentPhase,
-            azDeg = azimuthDeg,
-            elDeg = elevationDeg,
-            sharpness = sharpness,
-            brightness = brightness,
-            angularVelRad = angularVel,
-            nowMs = System.currentTimeMillis(),
-        )
-        if (bucket != null) {
-            takeFrame(bucket)
-        }
-    }
-
-    val (donePhase, totalPhase) = remember(phaseProgressTick, currentPhase, retakeMode) {
-        if (retakeMode) tracker.phaseProgress(currentPhase)
-        else fastSelector.progress(currentPhase)
-    }
-
     if (showFlipDialog) {
         AlertDialog(
             onDismissRequest = {},
@@ -422,9 +754,9 @@ fun CaptureScreen(
             text = {
                 Text(
                     if (retakeMode) {
-                        "第一階段（正放全角度）已完成！為了確保底部與側面完整重建（達 90% 門檻），請將物品翻轉另一面平放桌面後，繼續補拍 10° 與 35° 兩圈。"
+                        "第一階段完成！請將物品翻面放回中央，依補拍提示調整物品與鏡頭的相對視角，再手動拍攝不同側面。"
                     } else {
-                        "第一階段完成！請將物品翻面放回中央，再轉一圈（用手轉動或轉盤皆可，約 10 秒）。"
+                        "第一階段完成！請將物品翻面放回中央，慢慢轉動物品並手持跟拍另一面。"
                     }
                 )
             },
@@ -582,37 +914,45 @@ fun CaptureScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            CoverageDomeOverlay(
-                                buckets = tracker.phaseBuckets(currentPhase),
-                                azimuthDeg = azimuthDeg,
-                                elevationDeg = elevationDeg,
-                                modifier = Modifier.size(144.dp),
-                            )
-                            val guideLine = vm.draftStore.retakeGuides
-                                .take(3)
-                                .joinToString("、") { "${it.sector}(${it.elevation})" }
                             Surface(
                                 color = Color(0xFFB45309).copy(alpha = 0.88f),
                                 shape = RoundedCornerShape(10.dp),
                             ) {
-                                Text(
-                                    if (guideLine.isNotBlank()) {
-                                        "待補：$guideLine — 將該面轉向鏡頭按拍攝或移動對準黃點"
-                                    } else {
-                                        "將缺少角度轉向鏡頭按「手動拍攝」，建議補拍 4–6 張"
-                                    },
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelMedium,
+                                Column(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                )
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        "以下是模型視角提示，與手機羅盤方向不一定相同；請依物品外觀人工調整後手動拍攝。",
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                    vm.draftStore.retakeGuides.take(3).forEach { guide ->
+                                        Text(
+                                            "${guide.sector} • ${guide.elevation}：${guide.hint}",
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                    }
+                                    if (vm.draftStore.retakeGuides.isEmpty()) {
+                                        Text(
+                                            "請補拍未充分拍到的不同側面，建議至少拍攝 4 張清晰照片。",
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                    }
+                                }
                             }
                         }
                     } else if (isScanning) {
                         val (done, target) = remember(phaseProgressTick, currentPhase) { fastSelector.progress(currentPhase) }
                         val speedState = fastSelector.speedState(angularVel)
+                        val azimuthSpan = remember(phaseProgressTick, currentPhase) { fastSelector.azimuthSpanDeg() }
                         FastScanOverlay(
                             done = done,
                             target = target,
+                            azimuthSpan = azimuthSpan,
+                            azimuthTarget = fastSelector.minimumAzimuthSpanDeg,
                             elapsedSec = elapsedSec,
                             speedState = speedState,
                             modifier = Modifier
@@ -634,17 +974,22 @@ fun CaptureScreen(
                         modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
                     ) {
                         Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            val (done, target) = fastSelector.progress(currentPhase)
                             Text(
                                 if (retakeMode) {
-                                    "格位 $donePhase / $totalPhase  •  已拍 $capturedCount 張  •  清晰度 ${sharpness.toInt()}"
+                                    "補拍已拍 $capturedCount 張  •  清晰度 ${sharpness.toInt()}"
                                 } else {
-                                    "本階段 $donePhase/$totalPhase  •  累計 $capturedCount 張  •  清晰度 ${sharpness.toInt()}"
+                                    "本階段 $done/$target  •  累計 $capturedCount 張  •  清晰度 ${sharpness.toInt()}"
                                 },
                                 color = Color.White,
                                 style = MaterialTheme.typography.labelMedium,
                             )
                             Text(
-                                "方位 ${azimuthDeg.toInt()}° | 仰角 ${elevationDeg.toInt()}° | ${if (vm.draftStore.arCoreSupported) "ARCore 就緒" else "支援轉物／繞拍"}",
+                                if (retakeMode) {
+                                    "請依文字提示人工調整物品與鏡頭的相對視角"
+                                } else {
+                                    "持手機實際繞物品移動 • 只轉物品或原地轉手機不足以確保 3D 覆蓋"
+                                },
                                 color = Color(0xFFCCFBF1),
                                 style = MaterialTheme.typography.labelMedium,
                             )
@@ -662,7 +1007,7 @@ fun CaptureScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            "手機可固定不動（俯角約 30°–45° 對準物品），直接用手或轉盤將物品轉一圈 → 翻面再轉一圈；也可手持手機繞物品拍攝（約 20–30 秒完成）。",
+                            "持手機實際繞物品緩慢移動，鏡頭方位需至少覆蓋 240°；可同步慢慢轉動物品並保持置中。正放拍攝後翻面再繞拍，避免只在原地轉手機或只轉物品。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -682,10 +1027,23 @@ fun CaptureScreen(
                         ) {
                             Icon(Icons.Default.PlayArrow, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("開始 30 秒快速掃描")
+                            Text("開始手持跟拍")
                         }
                     }
                 } else {
+                    if (!retakeMode && !fastSelector.hasSufficientAzimuthCoverage()) {
+                        val azimuthSpan = fastSelector.azimuthSpanDeg().toInt()
+                        Text(
+                            if (fastSelector.isCaptureLimitReached(currentPhase)) {
+                                "鏡頭方位覆蓋 $azimuthSpan° / ${fastSelector.minimumAzimuthSpanDeg.toInt()}°，已達影格上限；仍可繼續，但可能需要補拍，不會以照片動畫冒充 3D。"
+                            } else {
+                                "鏡頭方位覆蓋 $azimuthSpan° / ${fastSelector.minimumAzimuthSpanDeg.toInt()}°；請持手機繞物品移動。只轉物品不會增加此覆蓋。"
+                            },
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -696,10 +1054,7 @@ fun CaptureScreen(
                     ) {
                         if (retakeMode) {
                             FilledTonalButton(
-                                onClick = {
-                                    val b = tracker.matchBucket(currentPhase, azimuthDeg, elevationDeg)
-                                    takeFrame(b)
-                                },
+                                onClick = { takeFrame() },
                             ) {
                                 Icon(Icons.Default.Camera, contentDescription = null)
                                 Spacer(Modifier.width(6.dp))
@@ -707,7 +1062,7 @@ fun CaptureScreen(
                             }
                         } else {
                             Text(
-                                "免按快門，均速轉動／繞行中…",
+                                "免按快門，慢速繞拍並轉動物品…",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -716,8 +1071,10 @@ fun CaptureScreen(
                         val canFinishPhase = if (retakeMode) {
                             capturedCount >= 4
                         } else {
-                            fastSelector.totalFramesFor(currentPhase) >= 12
+                            fastSelector.canFinishManually(currentPhase)
                         }
+                        val isEarlyFinish = !retakeMode &&
+                            fastSelector.totalFramesFor(currentPhase) < fastSelector.targetFor(currentPhase)
 
                         Button(
                             onClick = {
@@ -740,6 +1097,9 @@ fun CaptureScreen(
                             Text(
                                 when {
                                     retakeMode -> "完成預覽"
+                                    !fastSelector.hasSufficientAzimuthCoverage() && fastSelector.isCaptureLimitReached(currentPhase) ->
+                                        "覆蓋不足，仍繼續"
+                                    isEarlyFinish -> "提前完成（影格不足）"
                                     currentPhase == CapturePhase.UPRIGHT -> "完成此階段"
                                     else -> "完成此階段"
                                 }
@@ -756,13 +1116,15 @@ fun CaptureScreen(
 private fun FastScanOverlay(
     done: Int,
     target: Int,
+    azimuthSpan: Float,
+    azimuthTarget: Float,
     elapsedSec: Int,
     speedState: SpeedState,
     modifier: Modifier = Modifier,
 ) {
     val speedLabel = when (speedState) {
         SpeedState.OK -> "自動連拍中 ✓"
-        SpeedState.WAITING_MOTION -> "請轉動物品（或移動手機）"
+        SpeedState.WAITING_MOTION -> "請持手機繞物品移動並轉動物品"
         SpeedState.TOO_FAST -> "轉太快／手部移動中，請放慢或鬆手"
     }
     val speedColor = when (speedState) {
@@ -829,81 +1191,38 @@ private fun FastScanOverlay(
                 fontWeight = FontWeight.Bold,
             )
         }
-    }
-}
-
-@Composable
-private fun CoverageDomeOverlay(
-    buckets: List<RingBucket>,
-    azimuthDeg: Float,
-    elevationDeg: Float,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier = modifier) {
-        val cx = size.width / 2f
-        val cy = size.height / 2f
-        val maxR = size.minDimension * 0.44f
-        drawCircle(color = Color.Black.copy(alpha = 0.45f), radius = maxR + 10f)
-
-        val ringRadii = mapOf(0 to maxR * 0.92f, 1 to maxR * 0.68f, 2 to maxR * 0.44f, 3 to maxR * 0.20f)
-        buckets.forEach { b ->
-            val r = ringRadii[b.ringIndex] ?: maxR * 0.7f
-            val sweep = 360f / b.sectorCount.toFloat()
-            val start = b.sectorIndex * sweep - 90f
-            drawArc(
-                color = if (b.captured) Color(0xFF14B8A6) else Color.White.copy(alpha = 0.35f),
-                startAngle = start + 1.5f,
-                sweepAngle = (sweep - 3f).coerceAtLeast(2f),
-                useCenter = false,
-                topLeft = Offset(cx - r, cy - r),
-                size = Size(2 * r, 2 * r),
-                style = Stroke(width = 11f),
-            )
-        }
-
-        val normR = ((90f - elevationDeg.coerceIn(0f, 89f)) / 90f) * maxR
-        val rad = (azimuthDeg - 90f) * (PI.toFloat() / 180f)
-        val px = cx + normR * kotlin.math.cos(rad)
-        val py = cy + normR * kotlin.math.sin(rad)
-        drawCircle(color = Color(0xFFF59E0B), radius = 8f, center = Offset(px, py))
+        Text(
+            "鏡頭方位覆蓋 ${azimuthSpan.toInt()}° / ${azimuthTarget.toInt()}°",
+            color = Color.White,
+            style = MaterialTheme.typography.labelMedium,
+        )
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun InstantSpinPreviewScreen(
+fun MultiPhotoPreviewScreen(
     onBackToRetake: () -> Unit,
     onContinueToForm: () -> Unit,
     onQuickSubmitRetake: (String) -> Unit = {},
     vm: ScanViewModel = hiltViewModel(),
 ) {
     val ctx = LocalContext.current
-    val frames = remember { vm.draftStore.sortedFor360Spin() }
-    var currentIdx by remember { mutableIntStateOf(0) }
-    var autoSpin by remember { mutableStateOf(true) }
-
-    LaunchedEffect(autoSpin, frames.size) {
-        if (!autoSpin || frames.isEmpty()) return@LaunchedEffect
-        while (true) {
-            delay(110L)
-            currentIdx = (currentIdx + 1) % frames.size
-        }
-    }
-
-    val bmp: Bitmap? = remember(currentIdx, frames.size) {
-        if (frames.isEmpty()) null else BitmapFactory.decodeFile(frames[currentIdx].filePath)
-    }
+    val frames = vm.draftStore.frames.toList()
+    var selectedIndex by remember(vm.draftStore.draftId) { mutableIntStateOf(0) }
+    val displayedIndex = selectedIndex.coerceIn(0, (frames.size - 1).coerceAtLeast(0))
+    val photoPath = frames.getOrNull(displayedIndex)?.filePath
+    val bmp: Bitmap? = remember(photoPath) { photoPath?.let(BitmapFactory::decodeFile) }
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text("手機端即時 360° 照片預覽") }) },
+        topBar = { TopAppBar(title = { Text("確認物品照片") }) },
     ) { pad ->
         Column(
             modifier = Modifier.padding(pad).fillMaxSize().padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            val secPrefix = if (vm.draftStore.lastCaptureSeconds > 0) "本次拍攝 ${vm.draftStore.lastCaptureSeconds} 秒 • " else ""
             Text(
-                "${secPrefix}共拍攝 ${vm.draftStore.frames.size} 張照片（左右拖曳可檢視每個角度清晰度，不用等待伺服器建構模型即可先行確認）",
+                "確認每個角度都清晰完整。系統會逐張去背並保留多張照片供檢視與搜尋，不會合成 3D 模型或動畫。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -911,56 +1230,54 @@ fun InstantSpinPreviewScreen(
             ElevatedCard(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .pointerInput(frames.size) {
-                        if (frames.isEmpty()) return@pointerInput
-                        detectHorizontalDragGestures { _, dragAmount ->
-                            autoSpin = false
-                            val step = if (dragAmount > 0) 1 else -1
-                            currentIdx = ((currentIdx + step) + frames.size) % frames.size
-                        }
-                    },
+                    .weight(1f),
             ) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     if (bmp != null) {
                         Image(
                             bitmap = bmp.asImageBitmap(),
-                            contentDescription = "360° 預覽",
+                            contentDescription = "物品照片",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize(),
                         )
                     } else {
                         Text("尚無預覽照片")
                     }
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
-                    ) {
-                        Text(
-                            "角度 ${currentIdx + 1}/${frames.size.coerceAtLeast(1)}（${frames.getOrNull(currentIdx)?.azimuthDeg?.toInt() ?: 0}°）",
-                            color = Color.White,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                }
+            }
+            LazyRow(
+                modifier = Modifier.fillMaxWidth().height(84.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(frames) { index, frame ->
+                    val thumbnail = remember(frame.filePath) {
+                        BitmapFactory.decodeFile(frame.filePath)
+                    }
+                    if (thumbnail != null) {
+                        Image(
+                            bitmap = thumbnail.asImageBitmap(),
+                            contentDescription = "第 ${index + 1} 張照片",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .width(72.dp)
+                                .fillMaxHeight()
+                                .background(
+                                    if (index == displayedIndex) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant,
+                                    RoundedCornerShape(8.dp),
+                                )
+                                .clickable { selectedIndex = index },
                         )
                     }
                 }
             }
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedButton(
-                    onClick = { autoSpin = !autoSpin },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null)
-                    Text(if (autoSpin) "暫停旋轉" else "自動旋轉")
-                }
-                OutlinedButton(
-                    onClick = onBackToRetake,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Default.Refresh, contentDescription = null)
-                    Text("重拍")
-                }
+            OutlinedButton(
+                onClick = onBackToRetake,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = null)
+                Text("重拍照片")
             }
 
             if (vm.draftStore.retakeItemId != null) {
@@ -977,7 +1294,7 @@ fun InstantSpinPreviewScreen(
                     },
                     modifier = Modifier.fillMaxWidth().height(50.dp),
                 ) {
-                    Text("直接送出補拍重建（保留原拾獲資料）", fontWeight = FontWeight.Bold)
+                    Text("使用照片補拍（保留原拾獲資料）", fontWeight = FontWeight.Bold)
                 }
                 OutlinedButton(
                     onClick = onContinueToForm,
@@ -1084,7 +1401,7 @@ fun InfoFormScreen(
                 },
                 modifier = Modifier.fillMaxWidth().height(50.dp),
             ) {
-                Text("背景續傳並送出 3D 重建（${vm.draftStore.frames.size} 張）", fontWeight = FontWeight.Bold)
+                Text("背景上傳照片並開始去背辨識", fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -1124,32 +1441,69 @@ fun ProcessingAndRetakeScreen(
 ) {
     val ctx = LocalContext.current
     var resolvedItemId by remember { mutableStateOf(if (itemOrWorkKey.startsWith("pending:")) "" else itemOrWorkKey) }
+    var pendingUploadId by remember(itemOrWorkKey) {
+        mutableStateOf(itemOrWorkKey.removePrefix("pending:"))
+    }
+    var uploadError by remember(itemOrWorkKey) { mutableStateOf<String?>(null) }
+    var hasSavedUploadRequest by remember(itemOrWorkKey) { mutableStateOf(false) }
     val statusResp by vm.itemStatus.collectAsState()
+    val quickPreviewBitmap by vm.quickPreviewBitmap.collectAsState()
+    val quickPreviewError by vm.quickPreviewError.collectAsState()
     val errorMsg by vm.error.collectAsState()
+    val canRetryUpload = hasSavedUploadRequest &&
+        resolvedItemId.isNotBlank() &&
+        statusResp?.item_status in setOf("draft", "failed")
 
-    LaunchedEffect(itemOrWorkKey) {
+    LaunchedEffect(itemOrWorkKey, pendingUploadId) {
         vm.clearItemStatus()
         if (itemOrWorkKey.startsWith("pending:")) {
-            val wid = UUID.fromString(itemOrWorkKey.removePrefix("pending:"))
+            val wid = try {
+                UUID.fromString(pendingUploadId)
+            } catch (_: IllegalArgumentException) {
+                uploadError = "上傳工作識別碼無效，請返回後重新送出。"
+                return@LaunchedEffect
+            }
             val wm = WorkManager.getInstance(ctx)
-            while (true) {
-                val info = wm.getWorkInfoById(wid).get()
-                if (info?.state?.isFinished == true) {
-                    val iid = info.outputData.getString(FrameUploadWorker.KEY_RESULT_ITEM_ID).orEmpty()
-                    if (iid.isNotBlank()) {
-                        resolvedItemId = iid
-                        break
-                    }
+            val initialInfo = withContext(Dispatchers.IO) {
+                wm.getWorkInfoById(wid).get()
+            }
+            val info = if (initialInfo == null || initialInfo.state.isFinished) {
+                initialInfo
+            } else {
+                wm.getWorkInfoByIdLiveData(wid).asFlow().first {
+                    it?.state?.isFinished == true
                 }
-                delay(1500L)
+            }
+            if (info == null) {
+                uploadError = "找不到上傳工作，請返回後重新送出。"
+                return@LaunchedEffect
+            }
+            hasSavedUploadRequest = vm.hasSavedUploadRequest(ctx, wid)
+            val iid = info.outputData.getString(FrameUploadWorker.KEY_RESULT_ITEM_ID).orEmpty()
+            if (iid.isNotBlank()) {
+                resolvedItemId = iid
+            }
+            if (info.state != WorkInfo.State.SUCCEEDED) {
+                uploadError = info.outputData.getString(FrameUploadWorker.KEY_ERROR)
+                    ?: "照片上傳未完成，請檢查網路後重試。"
+            } else if (iid.isBlank()) {
+                uploadError = "上傳工作已結束，但伺服器未回傳物品編號。"
+            } else {
+                vm.clearSavedUploadRequest(ctx, wid)
             }
         }
         if (resolvedItemId.isNotBlank()) vm.pollItemStatus(resolvedItemId)
     }
 
-    Scaffold(topBar = { TopAppBar(title = { Text("3D 重建與品質驗證進度") }) }) { pad ->
+    LaunchedEffect(resolvedItemId, statusResp?.preview_ready) {
+        if (resolvedItemId.isNotBlank() && statusResp?.preview_ready == true) {
+            vm.loadQuickPhotoPreview(resolvedItemId)
+        }
+    }
+
+    Scaffold(topBar = { TopAppBar(title = { Text("照片處理進度") }) }) { pad ->
         Column(
-            modifier = Modifier.padding(pad).fillMaxSize().padding(20.dp),
+            modifier = Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             errorMsg?.let { err ->
@@ -1157,29 +1511,121 @@ fun ProcessingAndRetakeScreen(
                     Text(err, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(12.dp))
                 }
             }
+            uploadError?.let { err ->
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(err, color = MaterialTheme.colorScheme.onErrorContainer)
+                        if (canRetryUpload) {
+                            Button(
+                                onClick = {
+                                    val previousId = runCatching { UUID.fromString(pendingUploadId) }.getOrNull()
+                                    if (previousId == null) {
+                                        uploadError = "上傳工作識別碼無效，請返回後重新送出。"
+                                    } else {
+                                        runCatching { vm.retryUpload(ctx, previousId) }
+                                            .onSuccess {
+                                                pendingUploadId = it
+                                                uploadError = null
+                                            }
+                                            .onFailure {
+                                                uploadError = "無法重新嘗試上傳：${it.localizedMessage ?: "請返回後重新送出。"}"
+                                            }
+                                    }
+                                },
+                            ) {
+                                Text("重新嘗試上傳")
+                            }
+                        } else {
+                            Text(
+                                "目前狀態不可安全重送；請查看下方工作狀態或返回主頁。",
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                }
+            }
             if (resolvedItemId.isBlank()) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Text("正在透過 HTTPS 分段續傳照片至電腦伺服器...")
+                if (uploadError == null) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text("正在透過 HTTPS 分段續傳照片至電腦伺服器...")
+                } else {
+                    Text("上傳未完成，可重試或返回主頁。")
+                }
             } else {
                 val st = statusResp
                 val progress = (st?.job?.progress ?: 5) / 100f
                 LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
                 Text("物品編號：$resolvedItemId")
                 Text("目前狀態：${st?.item_status ?: "processing"}（步驟：${st?.job?.step ?: "queued"} ${(progress * 100).toInt()}%）")
-
+                if (st?.item_status == "processing") {
+                    val processingMessage = when (st.job?.step) {
+                        "queued" -> "照片正在等待背景處理程序接手。"
+                        "photo_processing" -> "正在去除背景並辨識物品外觀特徵。"
+                        else -> "正在處理照片並建立搜尋索引。"
+                    }
+                    Text(processingMessage, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (st?.preview_ready == true) {
+                    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("快速照片預覽已就緒", fontWeight = FontWeight.Bold)
+                            Text(
+                                "這是多角度實拍照片拼圖，不是 3D 模型，也不代表已通過品質檢核。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (quickPreviewBitmap != null) {
+                                Image(
+                                    bitmap = quickPreviewBitmap!!.asImageBitmap(),
+                                    contentDescription = "多角度快速照片預覽",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                                )
+                            } else if (quickPreviewError != null) {
+                                Text(
+                                    quickPreviewError!!,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                                OutlinedButton(
+                                    onClick = { vm.loadQuickPhotoPreview(resolvedItemId) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("重試載入預覽")
+                                }
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Text("正在載入預覽...")
+                            }
+                        }
+                    }
+                }
                 if (st?.item_status == "available") {
+                    val publishedMessage = when (st.render_mode) {
+                        "photo" -> "物品照片已完成去背與特徵辨識，並已上架。"
+                        else -> "物品照片已上架。"
+                    }
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
                         Text(
-                            "已通過 3D 相似度品質門檻（評分 ${st.quality_score ?: "OK"}），模型已上架！",
+                            publishedMessage,
                             modifier = Modifier.padding(14.dp),
                         )
                     }
                     Button(onClick = { onDoneAvailable(resolvedItemId) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("查看 3D 物品詳情")
+                        Text("查看物品照片")
                     }
                 } else if (st?.item_status == "needs_retake") {
                     Text(
-                        "品質檢核未過（已補拍 ${st.retake_count} / 2 次），請依以下角度補拍提示補強：",
+                        if (st.render_mode == "photo") {
+                            "照片處理需要重新拍攝（已補拍 ${st.retake_count} / 2 次）。請拍攝清楚且完整入鏡的物品照片："
+                        } else {
+                            "照片尚未通過影像品質檢查（已補拍 ${st.retake_count} / 2 次），請重新拍攝："
+                        },
                         color = MaterialTheme.colorScheme.error,
                         fontWeight = FontWeight.Bold,
                     )
@@ -1193,14 +1639,31 @@ fun ProcessingAndRetakeScreen(
                     }
                     if (st.retake_count < 2) {
                         Button(
-                            onClick = { vm.beginRetake(resolvedItemId) { _, _ -> onStartRetakeCapture() } },
+                            onClick = { vm.beginRetake(resolvedItemId) { onStartRetakeCapture() } },
                             modifier = Modifier.fillMaxWidth(),
-                        ) { Text("開啟引導補拍模式（剩餘 ${2 - st.retake_count} 次）") }
+                        ) { Text("重新拍攝照片（剩餘 ${2 - st.retake_count} 次）") }
                     }
                     OutlinedButton(
                         onClick = { vm.publishAsPhotoMode(resolvedItemId) },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("免補拍，改用 360° 實拍照片上架") }
+                    ) { Text("以現有照片上架") }
+                } else if (st?.item_status == "failed" || st?.job?.status == "failed") {
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Text(
+                                "照片處理失敗，尚未上架。",
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            st?.job?.error?.takeIf { it.isNotBlank() }?.let {
+                                Text(it, color = MaterialTheme.colorScheme.onErrorContainer)
+                            }
+                            Text(
+                                "請檢查網路或伺服器狀態後重新送出照片。",
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
                 }
             }
             OutlinedButton(onClick = onBackHome, modifier = Modifier.fillMaxWidth()) { Text("返回主頁（背景持續處理）") }

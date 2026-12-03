@@ -26,11 +26,20 @@ def test_files_path_traversal_and_role_glb(client: TestClient):
     client.post(
         f"/api/worker/jobs/{job['job_id']}/result",
         headers=w_h,
-        json={"status": "done", "item_updates": {"status": "available"}},
+        json={
+            "status": "done",
+            "item_updates": {
+                "status": "available",
+                "render_mode": "photo",
+                "metrics_json": {"photo_files": ["photo_000.png"]},
+            },
+        },
     )
 
     item_dir = get_settings().items_dir / item_id
     item_dir.mkdir(parents=True, exist_ok=True)
+    (item_dir / "photo.png").write_bytes(b"PNG_DATA")
+    (item_dir / "photo_000.png").write_bytes(b"VIEW_PNG_DATA")
     (item_dir / "model_full.glb").write_bytes(b"FULL_GLB")
     (item_dir / "model_public.glb").write_bytes(b"PUBLIC_GLB")
 
@@ -42,6 +51,25 @@ def test_files_path_traversal_and_role_glb(client: TestClient):
     r_own = client.get(f"/api/items/{item_id}/files/model.glb", headers=owner_h)
     assert r_own.status_code == 200
     assert r_own.content == b"PUBLIC_GLB"
+
+    photo_resp = client.get(
+        f"/api/items/{item_id}/files/photo.png",
+        headers=owner_h,
+    )
+    assert photo_resp.status_code == 200
+    assert photo_resp.headers["content-type"] == "image/png"
+    assert photo_resp.content == b"PNG_DATA"
+
+    view_resp = client.get(
+        f"/api/items/{item_id}/files/photo_000.png",
+        headers=owner_h,
+    )
+    assert view_resp.status_code == 200
+    assert view_resp.headers["content-type"] == "image/png"
+    assert view_resp.content == b"VIEW_PNG_DATA"
+    assert client.get(f"/api/items/{item_id}", headers=owner_h).json()["photos"] == [
+        "photo_000.png"
+    ]
 
     # Path traversal rejected
     r_trav = client.get(

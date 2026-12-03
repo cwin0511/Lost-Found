@@ -1,5 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,6 +29,7 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-2.5-flash"
     COLMAP_BIN: str = ""
+    COLMAP_GPU: Literal["auto", "on", "off"] = "auto"
     OPENMVS_DIR: str = ""
 
     @property

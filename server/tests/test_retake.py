@@ -44,6 +44,7 @@ def test_retake_flow_and_limit(client: TestClient):
     assert r1.json()["session"] == "R1"
     assert r1.json()["retake_count"] == 1
     assert r1.json()["retake_guides"][0]["sector"] == "左後方"
+    assert client.get(f"/api/items/{item_id}/status", headers=admin_h).json()["retake_count"] == 0
 
     # Upload retake frame & resubmit
     up1 = client.put(
@@ -58,6 +59,7 @@ def test_retake_flow_and_limit(client: TestClient):
         json={"found_at": "2026-12-02T14:30:00Z", "location_id": 1},
     )
     assert sub2.status_code == 200
+    assert client.get(f"/api/items/{item_id}/status", headers=admin_h).json()["retake_count"] == 1
 
     # Worker fails quality gate again
     job2 = client.post("/api/worker/jobs/next", headers=w_h).json()
@@ -73,9 +75,29 @@ def test_retake_flow_and_limit(client: TestClient):
     assert r2.json()["session"] == "R2"
     assert r2.json()["retake_count"] == 2
 
-    # Third retake -> 409 limit reached
-    r3 = client.post(f"/api/items/{item_id}/retake", headers=admin_h)
-    assert r3.status_code == 409
+    # Starting the same unsubmitted retake is idempotent and does not consume an attempt.
+    r2_again = client.post(f"/api/items/{item_id}/retake", headers=admin_h)
+    assert r2_again.status_code == 200
+    assert r2_again.json()["session"] == "R2"
+
+    client.put(
+        f"/api/items/{item_id}/frames/0?session=R2",
+        headers=admin_h,
+        files={"file": ("r2_0.jpg", make_jpeg_bytes((90, 100, 110)), "image/jpeg")},
+    )
+    assert client.post(f"/api/items/{item_id}/submit", headers=admin_h, json={}).status_code == 200
+    assert client.get(f"/api/items/{item_id}/status", headers=admin_h).json()["retake_count"] == 2
+
+    job3 = client.post("/api/worker/jobs/next", headers=w_h).json()
+    client.post(
+        f"/api/worker/jobs/{job3['job_id']}/result",
+        headers=w_h,
+        json={"status": "done", "item_updates": {"status": "needs_retake"}},
+    )
+
+    # Third retake and another reconstruction submission are both rejected.
+    assert client.post(f"/api/items/{item_id}/retake", headers=admin_h).status_code == 409
+    assert client.post(f"/api/items/{item_id}/submit", headers=admin_h, json={}).status_code == 409
 
 
 def test_retake_preserves_metadata_and_publish_photo(client: TestClient):
@@ -119,6 +141,15 @@ def test_retake_preserves_metadata_and_publish_photo(client: TestClient):
     assert rt.json()["storage_slot"] == "B-09"
     assert rt.json()["location_id"] == 1
 
+    # A retake submission must include new retake frames.
+    assert client.post(f"/api/items/{item_id}/submit", headers=admin_h, json={}).status_code == 400
+    uploaded_retake = client.put(
+        f"/api/items/{item_id}/frames/0?session=R1",
+        headers=admin_h,
+        files={"file": ("r1_0.jpg", make_jpeg_bytes((80, 90, 100)), "image/jpeg")},
+    )
+    assert uploaded_retake.status_code == 200
+
     # Resubmit omitting found_at & location_id preserves original metadata
     assert client.post(f"/api/items/{item_id}/submit", headers=admin_h, json={}).status_code == 200
     got = client.get(f"/api/items/{item_id}", headers=admin_h).json()
@@ -139,3 +170,16 @@ def test_retake_preserves_metadata_and_publish_photo(client: TestClient):
     assert pub.json()["status"] == "processing"
     next_job = client.post("/api/worker/jobs/next", headers=w_h).json()
     assert next_job["type"] == "publish_photo"
+    completed = client.post(
+        f"/api/worker/jobs/{next_job['job_id']}/result",
+        headers=w_h,
+        json={
+            "status": "done",
+            "item_updates": {"status": "available", "render_mode": "photo"},
+        },
+    )
+    assert completed.status_code == 200
+    status_resp = client.get(f"/api/items/{item_id}/status", headers=admin_h)
+    assert status_resp.status_code == 200
+    assert status_resp.json()["item_status"] == "available"
+    assert status_resp.json()["render_mode"] == "photo"

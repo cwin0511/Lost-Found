@@ -35,7 +35,7 @@ class FrameUploadWorker @AssistedInject constructor(
 
     private fun buildForegroundInfo(text: String): ForegroundInfo {
         val notif: Notification = NotificationCompat.Builder(applicationContext, CHANNEL_SERVICE)
-            .setContentTitle("拾光 3D 掃描上傳")
+            .setContentTitle("拾光物品照片上傳")
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_shiguang_logo)
             .setOngoing(true)
@@ -48,24 +48,53 @@ class FrameUploadWorker @AssistedInject constructor(
     }
 
     override suspend fun doWork(): Result {
-        val manifestPath = inputData.getString(KEY_MANIFEST_PATH) ?: return Result.failure()
+        val manifestPath = inputData.getString(KEY_MANIFEST_PATH)
+            ?: return failureResult("找不到掃描照片清單。")
         val manifestFile = File(manifestPath)
-        if (!manifestFile.isFile) return Result.failure()
+        if (!manifestFile.isFile) return failureResult("掃描照片清單已遺失，請重新掃描。")
 
-        val frames = json.decodeFromString<List<LocalCapturedFrame>>(manifestFile.readText())
+        val frames = try {
+            json.decodeFromString<List<LocalCapturedFrame>>(manifestFile.readText())
+        } catch (_: Exception) {
+            return failureResult("無法讀取掃描照片清單，請重新掃描。")
+        }
         val serverIdFile = File(manifestFile.parentFile, "server_item_id.txt")
+        val savedId = if (serverIdFile.isFile) {
+            try {
+                serverIdFile.readText().trim().takeIf { it.isNotBlank() }
+            } catch (_: Exception) {
+                return failureResult("無法讀取伺服器物品編號，請重新送出。")
+            }
+        } else {
+            null
+        }
         val existingId = inputData.getString(KEY_EXISTING_ITEM_ID)?.takeIf { it.isNotBlank() }
-            ?: if (serverIdFile.isFile) serverIdFile.readText().trim().takeIf { it.isNotBlank() } else null
+            ?: savedId
+        val missingFrame = frames.firstOrNull { !File(it.filePath).isFile }
+        if (missingFrame != null) {
+            return failureResult("掃描照片已遺失：${File(missingFrame.filePath).name}")
+        }
 
-        val foundAt = inputData.getString(KEY_FOUND_AT) ?: return Result.failure()
+        val foundAt = inputData.getString(KEY_FOUND_AT)
+            ?: return failureResult("缺少拾獲時間，無法送出。")
         val locationId = inputData.getInt(KEY_LOCATION_ID, -1)
-        if (locationId <= 0) return Result.failure()
+        if (locationId <= 0) return failureResult("缺少有效的拾獲地點，無法送出。")
         val storageSlot = inputData.getString(KEY_STORAGE_SLOT)
         val notes = inputData.getString(KEY_NOTES)
 
+        var itemId: String? = existingId
         return try {
             setForeground(buildForegroundInfo("建立失物建檔工作..."))
-            val itemId = existingId ?: api.createItem().id.also { serverIdFile.writeText(it) }
+            val resolvedItemId = existingId ?: api.createItem().id.also { serverIdFile.writeText(it) }
+            itemId = resolvedItemId
+            if (existingId != null) {
+                val currentStatus = api.getItemStatus(resolvedItemId).item_status
+                if (currentStatus in setOf("processing", "available", "claim_pending")) {
+                    return Result.success(
+                        androidx.work.workDataOf(KEY_RESULT_ITEM_ID to resolvedItemId)
+                    )
+                }
+            }
 
             frames.forEachIndexed { idx, frame ->
                 val f = File(frame.filePath)
@@ -98,7 +127,7 @@ class FrameUploadWorker @AssistedInject constructor(
                     ).toRequestBody("application/json".toMediaType())
 
                     api.uploadFrame(
-                        itemId = itemId,
+                        itemId = resolvedItemId,
                         idx = frame.idx,
                         session = frame.session,
                         file = filePart,
@@ -107,9 +136,9 @@ class FrameUploadWorker @AssistedInject constructor(
                 }
             }
 
-            setForeground(buildForegroundInfo("送出伺服器 3D 重建佇列..."))
+            setForeground(buildForegroundInfo("送出照片去背與特徵辨識..."))
             api.submitItem(
-                itemId = itemId,
+                itemId = resolvedItemId,
                 body = SubmitItemRequest(
                     found_at = foundAt,
                     location_id = locationId,
@@ -117,11 +146,27 @@ class FrameUploadWorker @AssistedInject constructor(
                     notes = notes?.takeIf { it.isNotBlank() },
                 ),
             )
-            Result.success(androidx.work.workDataOf(KEY_RESULT_ITEM_ID to itemId))
-        } catch (_: Exception) {
-            if (runAttemptCount < 5) Result.retry() else Result.failure()
+            Result.success(androidx.work.workDataOf(KEY_RESULT_ITEM_ID to resolvedItemId))
+        } catch (exception: Exception) {
+            if (runAttemptCount < 5) {
+                Result.retry()
+            } else {
+                val detail = exception.localizedMessage
+                    ?.takeIf { it.isNotBlank() }
+                    ?.take(160)
+                    ?: exception.javaClass.simpleName
+                Result.failure(
+                    androidx.work.workDataOf(
+                        KEY_ERROR to "照片上傳失敗：$detail",
+                        KEY_RESULT_ITEM_ID to itemId.orEmpty(),
+                    )
+                )
+            }
         }
     }
+
+    private fun failureResult(message: String): Result =
+        Result.failure(androidx.work.workDataOf(KEY_ERROR to message))
 
     companion object {
         const val CHANNEL_SERVICE = "shiguang_service"
@@ -133,5 +178,6 @@ class FrameUploadWorker @AssistedInject constructor(
         const val KEY_STORAGE_SLOT = "storage_slot"
         const val KEY_NOTES = "notes"
         const val KEY_RESULT_ITEM_ID = "result_item_id"
+        const val KEY_ERROR = "error"
     }
 }

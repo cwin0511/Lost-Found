@@ -74,13 +74,14 @@ def select_next_question(
     asked_attrs: list[str],
     loc_names: dict[int, str],
     stop_count: int = 5,
+    known_attrs: set[str] | None = None,
 ) -> dict[str, Any] | None:
-    """依候選集加權分數挑選資訊熵 H(A) 最大且未問過的屬性作為下一題。"""
+    """依候選集加權分數挑選資訊熵最大且尚未由查詢確認的屬性。"""
     if len(candidates) <= stop_count:
         return None
 
     total_w = sum(max(1e-6, sc) for _, sc in candidates)
-    asked_set = set(asked_attrs)
+    asked_set = set(asked_attrs) | (known_attrs or set())
 
     best_attr: str | None = None
     best_prompt: str = ""

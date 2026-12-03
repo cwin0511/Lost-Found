@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from io import BytesIO
+import logging
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 import numpy as np
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel
 from sqlmodel import Session
 
@@ -13,7 +14,7 @@ from app.api.items import _serialize_item
 from app.db import get_session
 from app.models import Item, SearchSession, User, utcnow
 from app.search.embeddings import get_embedder
-from app.search.engine import PUBLIC_SEARCH_STATUSES, rank_items_hybrid
+from app.search.engine import PUBLIC_SEARCH_STATUSES, parse_query_cues, rank_items_hybrid
 from app.search.narrowing import (
     apply_answer_reweight,
     load_location_names,
@@ -21,10 +22,11 @@ from app.search.narrowing import (
     select_next_question,
 )
 from app.security import current_user
-from app.worker.features import extract_dominant_colors
+from app.worker.features import extract_dominant_colors, extract_keywords_from_image
 from app.worker.segment import clean_foreground_mask, get_rembg_session
 
 router = APIRouter(prefix="/api/search", tags=["search"])
+logger = logging.getLogger(__name__)
 
 
 class SearchRequest(BaseModel):
@@ -55,12 +57,48 @@ def _serialize_ranked(
     return out
 
 
+def _query_features(query_text: str | None) -> tuple[list[str], set[str]]:
+    cues = parse_query_cues(query_text)
+    labels: list[str] = []
+    attrs: set[str] = set()
+    if cues["subcategories"]:
+        labels.extend(cues["subcategories"])
+        attrs.update({"category", "subcategory"})
+    elif cues["categories"]:
+        labels.extend(cues["categories"])
+        attrs.add("category")
+    if cues["colors"]:
+        labels.extend(cues["colors"])
+        attrs.add("primary_color")
+    if cues["materials"]:
+        labels.extend(cues["materials"])
+        attrs.add("material")
+    return list(dict.fromkeys(labels)), attrs
+
+
+def _next_question(
+    candidates: list[tuple[Item, float]],
+    asked_attrs: list[str],
+    loc_names: dict[int, str],
+    query_text: str | None,
+) -> dict[str, Any] | None:
+    _, known_attrs = _query_features(query_text)
+    return select_next_question(
+        candidates,
+        asked_attrs,
+        loc_names,
+        stop_count=5,
+        known_attrs=known_attrs,
+    )
+
+
 def _start_search_session(
     db: Session,
     user: User,
     query_text: str | None,
     filters: dict[str, Any],
     ranked: list[tuple[Item, float]],
+    extracted_keywords: list[str] | None = None,
 ) -> dict[str, Any]:
     loc_names = load_location_names(db)
     scores_map = {it.id: float(sc) for it, sc in ranked}
@@ -78,13 +116,18 @@ def _start_search_session(
     db.refresh(sess)
 
     primary, other = partition_candidates(scores_map, items_by_id)
-    next_q = select_next_question(primary, [], loc_names, stop_count=5)
+    query_features, _ = _query_features(query_text)
+    extra_kw = [k for k in (extracted_keywords or []) if k]
+    merged_features = list(dict.fromkeys([*extra_kw, *query_features]))
+    next_q = _next_question(primary, [], loc_names, query_text)
     is_admin = user.role == "admin"
     return {
         "session_id": sess.id,
         "items": _serialize_ranked(primary, is_admin, loc_names),
         "other_possible": _serialize_ranked(other, is_admin, loc_names),
         "next_question": next_q,
+        "query_features": merged_features,
+        "extracted_keywords": extra_kw,
         "total_candidates": len(ranked),
         "can_back": False,
     }
@@ -123,7 +166,7 @@ async def search_by_image(
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="圖片超過 12 MB 上限")
     try:
         with Image.open(BytesIO(raw)) as im:
-            rgb_pil = im.convert("RGB")
+            rgb_pil = ImageOps.exif_transpose(im).convert("RGB")
     except (UnidentifiedImageError, OSError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="無效的圖片格式") from exc
 
@@ -134,17 +177,33 @@ async def search_by_image(
         from rembg import remove
 
         rgba = np.asarray(remove(rgb_pil, session=get_rembg_session()), dtype=np.uint8)
-        if rgba.ndim == 3 and rgba.shape[2] == 4:
-            mask = clean_foreground_mask(rgba[:, :, 3])
-            fg_arr = rgb.copy()
-            fg_arr[mask < 128] = 245
-            fg_pil = Image.fromarray(fg_arr, mode="RGB")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.exception("Image-search background removal failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="圖片去背暫時失敗，請稍後重試或改用文字搜尋",
+        ) from exc
+    if rgba.ndim != 3 or rgba.shape[2] != 4:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="圖片去背未能產生有效遮罩，請改用背景簡單的照片",
+        )
+    mask = clean_foreground_mask(rgba[:, :, 3])
+    if not (mask >= 128).any():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="無法辨識參考圖片中的物品，請更換背景較簡單的照片",
+        )
+    fg_arr = rgb.copy()
+    fg_arr[mask < 128] = 245
+    fg_pil = Image.fromarray(fg_arr, mode="RGB")
 
-    colors = extract_dominant_colors([rgb], [mask], top_k=2)
+    kw_info = extract_keywords_from_image(rgb, mask)
+    extracted_kw: list[str] = list(kw_info.get("keywords") or [])
+    colors = (kw_info.get("features") or {}).get("colors") or extract_dominant_colors([rgb], [mask], top_k=2)
     q_vec = get_embedder().encode_images([fg_pil])[0]
 
+    merged_query = " ".join(p.strip() for p in [query or "", kw_info.get("query_text") or ""] if p and p.strip())
     filters = {
         "category": category,
         "location_id": location_id,
@@ -153,12 +212,19 @@ async def search_by_image(
     }
     ranked = rank_items_hybrid(
         db,
-        query_text=query,
+        query_text=merged_query or None,
         filters=filters,
         query_image_vec=q_vec,
         query_image_colors=colors,
     )
-    return _start_search_session(db, user, query or "[以圖搜圖]", filters, ranked)
+    return _start_search_session(
+        db,
+        user,
+        merged_query or "[以圖搜圖]",
+        filters,
+        ranked,
+        extracted_keywords=extracted_kw,
+    )
 
 
 def _load_session_items(db: Session, scores_json: dict[str, float]) -> dict[str, Item]:
@@ -181,6 +247,25 @@ def answer_narrowing(
     if sess is None or (sess.user_id != user.id and user.role != "admin"):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到搜尋工作階段")
 
+    items_by_id = _load_session_items(db, sess.scores_json or {})
+    loc_names = load_location_names(db)
+    current_primary, _ = partition_candidates(sess.scores_json or {}, items_by_id)
+    offered = _next_question(
+        current_primary,
+        sess.asked_attrs or [],
+        loc_names,
+        sess.query_text,
+    )
+    if (
+        offered is None
+        or body.attribute != offered["attribute"]
+        or body.answer not in offered["options"]
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="這個特徵選項已失效，請依目前顯示的問題重新選擇",
+        )
+
     history = list(sess.history_json or [])
     history.append(
         {
@@ -189,8 +274,6 @@ def answer_narrowing(
         }
     )
 
-    items_by_id = _load_session_items(db, sess.scores_json or {})
-    loc_names = load_location_names(db)
     new_scores = apply_answer_reweight(
         sess.scores_json or {},
         items_by_id,
@@ -211,13 +294,14 @@ def answer_narrowing(
     db.refresh(sess)
 
     primary, other = partition_candidates(new_scores, items_by_id)
-    next_q = select_next_question(primary, asked, loc_names, stop_count=5)
+    next_q = _next_question(primary, asked, loc_names, sess.query_text)
     is_admin = user.role == "admin"
     return {
         "session_id": sess.id,
         "items": _serialize_ranked(primary, is_admin, loc_names),
         "other_possible": _serialize_ranked(other, is_admin, loc_names),
         "next_question": next_q,
+        "query_features": _query_features(sess.query_text)[0],
         "total_candidates": len(primary) + len(other),
         "can_back": len(history) > 0,
     }
@@ -249,13 +333,14 @@ def back_narrowing(
     items_by_id = _load_session_items(db, sess.scores_json or {})
     loc_names = load_location_names(db)
     primary, other = partition_candidates(sess.scores_json or {}, items_by_id)
-    next_q = select_next_question(primary, sess.asked_attrs or [], loc_names, stop_count=5)
+    next_q = _next_question(primary, sess.asked_attrs or [], loc_names, sess.query_text)
     is_admin = user.role == "admin"
     return {
         "session_id": sess.id,
         "items": _serialize_ranked(primary, is_admin, loc_names),
         "other_possible": _serialize_ranked(other, is_admin, loc_names),
         "next_question": next_q,
+        "query_features": _query_features(sess.query_text)[0],
         "total_candidates": len(primary) + len(other),
         "can_back": len(history) > 0,
     }

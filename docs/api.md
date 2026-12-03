@@ -13,15 +13,16 @@
 ## 2. 掃描歸檔與檔案存取
 - `POST /api/items`（管理員）：建立草稿物品，回傳 `{"id"}`。
 - `PUT /api/items/{id}/frames/{idx}?session=A|B|R1|R2`（管理員）：Multipart JPEG 上傳（驗證 JPEG 與 `MAX_FRAME_MB` 上限），同 SHA-256 冪等跳過；可選附 `pose` JSON（含 `az`、`el`、`position`）。
-- `POST /api/items/{id}/submit`（管理員）：寫入 `found_at`、`location_id`、`storage_slot`、`notes`，狀態轉為 `processing` 並建立 Worker 佇列工作。
-- `GET /api/items/{id}/status`：查詢重建步驟、百分比進度、分數與 `retake_guides`。
+- `POST /api/items/{id}/submit`（管理員）：寫入 `found_at`、`location_id`、`storage_slot`、`notes`，狀態轉為 `processing` 並建立照片處理工作。新工作逐張處理多角度照片，不執行 3D 重建；草稿、待補拍與技術失敗的物件可重新送出。
+- `GET /api/items/{id}/status`：查詢照片處理步驟、百分比進度、`render_mode` 與錯誤。成功的新物件以 `render_mode=photo` 上架；管理員亦可查看 `metrics_json` 與舊工作之 `preview_ready`。
+- `GET /api/items/{id}/preview`（管理員）：舊工作若有 `preview_ready=true`，可下載多角度照片拼圖。
 - `POST /api/items/{id}/retake`（管理員）：進入補拍模式（上限 2 次，回傳 `R1`/`R2` 與指引）。
-- `GET /api/items/{id}/files/{name}`：`name` 限 `model.glb`、`spin.webp`、`photo_spin.webp`、`thumb.jpg`；失主角色取得 `model.glb` 時自動供應敏感文字模糊後之 `model_public.glb`，管理員取得完整版 `model_full.glb`。
+- `GET /api/items/{id}/files/{name}`：支援多角度去背照片 `photo_000.png` 等、主照片 `photo.png`（去背透明 PNG）與靜態 `thumb.jpg`；舊資料仍可讀取 `model.glb`、`spin.webp`、`photo_spin.webp`。
 
 ## 3. 混合搜尋與熵減追問
-- `POST /api/search`：輸入 `query`、`category`、`color`、`location_id`、`found_from`、`found_to`，以硬篩選＋RRF 融合（`Chinese-CLIP`＋SQLite FTS5＋結構化屬性）建立搜尋階段，回傳 `session_id`、`items`、`other_possible` 與最佳資訊熵追問 `next_question`。
-- `POST /api/search/image`：Multipart 上傳參考圖片去背後以向量＋主色搜圖。
-- `POST /api/search/{session_id}/answer`：提交 `attribute` 與 `answer`（支援 `"不確定"`），軟性重加權候選集；主要候選 `≤ 5` 件時停止追問。
+- `POST /api/search`：輸入 `query`、`category`、`color`、`location_id`、`found_from`、`found_to`，以硬篩選＋RRF 融合（`Chinese-CLIP`＋SQLite FTS5＋結構化屬性）建立搜尋階段，並回傳正規化後的 `query_features`、候選清單與 `next_question`。
+- `POST /api/search/image`：Multipart 上傳參考圖片去背後，以向量＋主色搜圖；若去背失敗回傳 `503`，不會靜默改用未處理影像。
+- `POST /api/search/{session_id}/answer`：提交目前顯示的 `attribute` 與 `answer` 按鈕選項（支援 `"不確定"`），軟性重加權候選集；無效或過期選項回傳 `409`，主要候選 `≤ 5` 件時停止追問。
 - `POST /api/search/{session_id}/back`：復原至上一題狀態與候選權重。
 
 ## 4. 認領、遺失登記、即時通知與系統更新
