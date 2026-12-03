@@ -135,6 +135,11 @@ class MainActivity : ComponentActivity() {
                             InstantSpinPreviewScreen(
                                 onBackToRetake = { nav.popBackStack() },
                                 onContinueToForm = { nav.navigate("info_form") },
+                                onQuickSubmitRetake = { key ->
+                                    nav.navigate("processing/$key") {
+                                        popUpTo("home")
+                                    }
+                                },
                             )
                         }
                         composable("info_form") {

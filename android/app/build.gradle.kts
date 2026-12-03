@@ -24,8 +24,8 @@ android {
         applicationId = "tw.lostfound.shiguang"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 4
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -124,6 +124,7 @@ dependencies {
 
     implementation(libs.sceneview)
     implementation(libs.arcore)
+    implementation(libs.androidx.exifinterface)
 
     debugImplementation(libs.androidx.ui.tooling)
     testImplementation(libs.junit)

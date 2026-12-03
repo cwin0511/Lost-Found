@@ -12,15 +12,38 @@ from app.config import get_settings
 
 _SESSION_CACHE: dict[str, Any] = {}
 _OCR_ENGINE: Any | None = None
+_OCR_PROVIDER: str = "uninitialized"
+_OPENCL_READY: bool = False
+
+try:
+    if cv2.ocl.haveOpenCL():
+        cv2.ocl.setUseOpenCL(True)
+        _OPENCL_READY = bool(cv2.ocl.useOpenCL())
+except Exception:
+    _OPENCL_READY = False
 
 
 def get_ocr_engine() -> Any:
-    global _OCR_ENGINE
+    global _OCR_ENGINE, _OCR_PROVIDER
     if _OCR_ENGINE is None:
         from rapidocr_onnxruntime import RapidOCR
 
-        _OCR_ENGINE = RapidOCR()
+        try:
+            _OCR_ENGINE = RapidOCR(det_use_dml=True, cls_use_dml=True, rec_use_dml=True)
+            _OCR_PROVIDER = "DmlExecutionProvider"
+        except Exception:
+            _OCR_ENGINE = RapidOCR()
+            _OCR_PROVIDER = "CPUExecutionProvider"
     return _OCR_ENGINE
+
+
+def get_opencl_status() -> str:
+    if not _OPENCL_READY:
+        return "disabled"
+    try:
+        return cv2.ocl.Device.getDefault().name() or "OpenCL"
+    except Exception:
+        return "OpenCL"
 
 
 def ensure_u2net_home() -> Path:

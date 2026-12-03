@@ -176,3 +176,35 @@ def test_clean_foreground_mask_drops_border_furniture():
     cleaned = clean_foreground_mask(alpha)
     assert cleaned[110, 150] == 255
     assert cleaned[240, 150] == 0
+
+
+def test_is_stationary_camera_wraparound_and_orbit(tmp_path: Path):
+    from app.worker.preprocess import FrameInfo
+    from app.worker.recon import _is_stationary_camera
+
+    frames = [
+        FrameInfo(
+            src_path=tmp_path / f"A_{i:03d}.jpg",
+            out_path=tmp_path / f"A_{i:04d}.jpg",
+            session="A",
+            sharpness=80.0,
+            brightness=128.0,
+            width=1920,
+            height=1440,
+        )
+        for i in range(6)
+    ]
+
+    assert _is_stationary_camera(frames, None) is False
+
+    # Wrap-around near +/-180 deg (e.g. -178 to +179 = 3 deg span) -> stationary
+    poses_180 = {f"A_{i:03d}.jpg": {"az": -178.0 if i % 2 == 0 else 179.0} for i in range(6)}
+    assert _is_stationary_camera(frames, poses_180) is True
+
+    # Wrap-around near 0/360 deg (358 to 2 = 4 deg span) -> stationary
+    poses_360 = {f"A_{i:03d}.jpg": {"az": 358.0 if i % 2 == 0 else 2.0} for i in range(6)}
+    assert _is_stationary_camera(frames, poses_360) is True
+
+    # Full 330 deg orbit -> not stationary
+    poses_orbit = {f"A_{i:03d}.jpg": {"az": float(i * 60)} for i in range(6)}
+    assert _is_stationary_camera(frames, poses_orbit) is False

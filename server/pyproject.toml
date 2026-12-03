@@ -29,6 +29,8 @@ dependencies = [
     "opencc-python-reimplemented>=0.1.7",
     "rapidocr-onnxruntime>=1.4.4",
     "scikit-learn>=1.9.1",
+    "onnx>=1.23.2",
+    "onnxscript>=0.7.2",
 ]
 
 [dependency-groups]

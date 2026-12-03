@@ -76,3 +76,66 @@ def test_retake_flow_and_limit(client: TestClient):
     # Third retake -> 409 limit reached
     r3 = client.post(f"/api/items/{item_id}/retake", headers=admin_h)
     assert r3.status_code == 409
+
+
+def test_retake_preserves_metadata_and_publish_photo(client: TestClient):
+    admin_tok = login_token(client, "admin", "AdminPass!123")["access_token"]
+    admin_h = {"Authorization": f"Bearer {admin_tok}"}
+    w_h = {"X-Worker-Token": "test-worker-token"}
+
+    item_id = client.post("/api/items", headers=admin_h).json()["id"]
+    client.put(
+        f"/api/items/{item_id}/frames/0?session=A",
+        headers=admin_h,
+        files={"file": ("f0.jpg", make_jpeg_bytes(), "image/jpeg")},
+    )
+    # Draft without location_id rejected (400)
+    bad_sub = client.post(f"/api/items/{item_id}/submit", headers=admin_h, json={})
+    assert bad_sub.status_code == 400
+
+    assert (
+        client.post(
+            f"/api/items/{item_id}/submit",
+            headers=admin_h,
+            json={
+                "found_at": "2026-12-02T14:30:00Z",
+                "location_id": 1,
+                "storage_slot": "B-09",
+                "notes": "黑色皮夾",
+            },
+        ).status_code
+        == 200
+    )
+
+    job1 = client.post("/api/worker/jobs/next", headers=w_h).json()
+    client.post(
+        f"/api/worker/jobs/{job1['job_id']}/result",
+        headers=w_h,
+        json={"status": "done", "item_updates": {"status": "needs_retake", "quality_score": 0.72}},
+    )
+
+    rt = client.post(f"/api/items/{item_id}/retake", headers=admin_h)
+    assert rt.status_code == 200
+    assert rt.json()["storage_slot"] == "B-09"
+    assert rt.json()["location_id"] == 1
+
+    # Resubmit omitting found_at & location_id preserves original metadata
+    assert client.post(f"/api/items/{item_id}/submit", headers=admin_h, json={}).status_code == 200
+    got = client.get(f"/api/items/{item_id}", headers=admin_h).json()
+    assert got["storage_slot"] == "B-09"
+    assert got["notes"] == "黑色皮夾"
+    assert got["location_id"] == 1
+
+    job2 = client.post("/api/worker/jobs/next", headers=w_h).json()
+    client.post(
+        f"/api/worker/jobs/{job2['job_id']}/result",
+        headers=w_h,
+        json={"status": "done", "item_updates": {"status": "needs_retake"}},
+    )
+
+    # Admin can choose publish-photo directly instead of forced retake
+    pub = client.post(f"/api/items/{item_id}/publish-photo", headers=admin_h)
+    assert pub.status_code == 200
+    assert pub.json()["status"] == "processing"
+    next_job = client.post("/api/worker/jobs/next", headers=w_h).json()
+    assert next_job["type"] == "publish_photo"

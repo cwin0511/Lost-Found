@@ -1,6 +1,7 @@
 package tw.lostfound.shiguang.ui.scan
 
 import kotlinx.serialization.Serializable
+import tw.lostfound.shiguang.core.network.dto.RetakeGuideDto
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -141,18 +142,44 @@ class ScanDraftStore @Inject constructor() {
     var frames: MutableList<LocalCapturedFrame> = mutableListOf()
     var retakeItemId: String? = null
     var retakeSession: String = "R1"
+    var retakeGuides: List<RetakeGuideDto> = emptyList()
+    var retakeTargets: List<Pair<Float, Float>> = emptyList()
+    var retakeFoundAt: String? = null
+    var retakeLocationId: Int? = null
+    var retakeStorageSlot: String? = null
+    var retakeNotes: String? = null
     var arCoreSupported: Boolean = false
+    var lastCaptureSeconds: Int = 0
 
     fun resetNewScan(id: String) {
         draftId = id
         frames.clear()
         retakeItemId = null
+        retakeGuides = emptyList()
+        retakeTargets = emptyList()
+        retakeFoundAt = null
+        retakeLocationId = null
+        retakeStorageSlot = null
+        retakeNotes = null
+        lastCaptureSeconds = 0
     }
 
     fun sortedFor360Spin(): List<LocalCapturedFrame> {
         val phaseA = frames.filter { it.session == "A" }
         val base = phaseA.ifEmpty { frames }
-        return base.sortedBy { ((it.azimuthDeg % 360f) + 360f) % 360f }
+        if (base.size < 4) return base.sortedBy { it.idx }
+        val sortedAz = base.map { ((it.azimuthDeg % 360f) + 360f) % 360f }.sorted()
+        var maxGap = 360f - sortedAz.last() + sortedAz.first()
+        for (i in 0 until sortedAz.size - 1) {
+            val g = sortedAz[i + 1] - sortedAz[i]
+            if (g > maxGap) maxGap = g
+        }
+        val span = 360f - maxGap
+        return if (span >= 120f) {
+            base.sortedBy { ((it.azimuthDeg % 360f) + 360f) % 360f }
+        } else {
+            base.sortedBy { it.idx }
+        }
     }
 
     fun clearFiles() {

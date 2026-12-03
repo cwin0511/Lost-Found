@@ -68,6 +68,9 @@ interface ApiService {
     @POST("api/items/{id}/retake")
     suspend fun startRetake(@Path("id") itemId: String): StartRetakeResponse
 
+    @POST("api/items/{id}/publish-photo")
+    suspend fun publishPhotoMode(@Path("id") itemId: String): SubmitItemResponse
+
     @POST("api/search")
     suspend fun search(@Body body: SearchRequestDto): SearchResponseDto
 

@@ -15,11 +15,11 @@ from app.db import get_engine
 from app.models import Item, ItemFrame
 from app.search.embeddings import get_embedder
 from app.worker.features import _crop_foreground_on_neutral, extract_item_features
-from app.worker.recon import reconstruct_item
+from app.worker.recon import _fallback_photo_mode, reconstruct_item
 from app.worker.segment import blur_sensitive_image, segment_image
 
 
-def _collect_item_inputs(item_id: str) -> tuple[bool, list[Path], dict[str, dict]]:
+def _collect_item_inputs(item_id: str) -> tuple[bool, int, list[Path], dict[str, dict]]:
     settings = get_settings()
     engine = get_engine()
     with Session(engine) as db:
@@ -41,7 +41,7 @@ def _collect_item_inputs(item_id: str) -> tuple[bool, list[Path], dict[str, dict
                 paths.append(p)
                 if f.pose_json:
                     poses[f.filename] = f.pose_json
-        return item.is_sensitive, paths, poses
+        return item.is_sensitive, item.retake_count, paths, poses
 
 
 def process_one_job(client: httpx.Client, worker_id: str) -> bool:
@@ -52,6 +52,7 @@ def process_one_job(client: httpx.Client, worker_id: str) -> bool:
     job = resp.json()
     job_id = job["job_id"]
     item_id = job["item_id"]
+    job_type = job.get("type", "process")
 
     settings = get_settings()
     work_dir = settings.DATA_DIR / "logs" / f"work_{item_id}"
@@ -67,15 +68,39 @@ def process_one_job(client: httpx.Client, worker_id: str) -> bool:
             pass
 
     try:
-        is_sensitive, paths, poses = _collect_item_inputs(item_id)
-        res = reconstruct_item(
-            input_images=paths,
-            work_dir=work_dir,
-            out_dir=out_dir,
-            is_sensitive=is_sensitive,
-            frame_poses=poses,
-            progress_cb=_cb,
-        )
+        is_sensitive, retake_count, paths, poses = _collect_item_inputs(item_id)
+        if job_type == "publish_photo":
+            _cb("photo_spin", 55)
+            masks: dict[str, np.ndarray] = {}
+            for p in paths[:36]:
+                _, m = segment_image(p)
+                masks[p.name] = m
+            angles = {
+                fn: (float(p["az"]), float(p.get("el", 15.0)))
+                for fn, p in poses.items()
+                if "az" in p
+            }
+            res = _fallback_photo_mode(
+                paths,
+                out_dir,
+                masks,
+                angles or None,
+                time.perf_counter(),
+                len(paths),
+                min(len(paths), 36),
+                0,
+                "管理員核定以 360° 實拍照片上架",
+            )
+        else:
+            res = reconstruct_item(
+                input_images=paths,
+                work_dir=work_dir,
+                out_dir=out_dir,
+                is_sensitive=is_sensitive,
+                frame_poses=poses,
+                retake_count=retake_count,
+                progress_cb=_cb,
+            )
         updates: dict = {
             "status": res.status,
             "render_mode": res.render_mode,

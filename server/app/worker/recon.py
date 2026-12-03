@@ -30,7 +30,7 @@ from app.worker.postprocess import (
     level_uv_texture_multiview,
     supplement_missing_silhouette,
 )
-from app.worker.preprocess import normalize_and_select_frames
+from app.worker.preprocess import FrameInfo, normalize_and_select_frames
 from app.worker.quality import evaluate_holdout_views, save_holdout_comparison_image
 from app.worker.render import (
     generate_mesh_previews,
@@ -148,6 +148,36 @@ def _hs_hist(img_path: Path) -> np.ndarray:
     return hist
 
 
+def _is_stationary_camera(
+    frames: list[FrameInfo],
+    frame_poses: dict[str, dict[str, Any]] | None,
+) -> bool:
+    """若任一掃描階段（≥4 張）之手機方位角總跨距 < 90°，判定為固定手機、旋轉物品拍攝。"""
+    if not frame_poses:
+        return False
+    by_session: dict[str, list[float]] = {}
+    for f in frames:
+        pose = frame_poses.get(f.src_path.name)
+        if not pose or "az" not in pose:
+            continue
+        try:
+            az = ((float(pose["az"]) % 360.0) + 360.0) % 360.0
+        except (TypeError, ValueError):
+            continue
+        by_session.setdefault(f.session, []).append(az)
+
+    for vals in by_session.values():
+        if len(vals) < 4:
+            continue
+        vals.sort()
+        gaps = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+        gaps.append(360.0 - vals[-1] + vals[0])
+        span = 360.0 - max(gaps)
+        if span < 90.0:
+            return True
+    return False
+
+
 def _run_sequential_sfm(
     colmap_bin: str,
     norm_dir: Path,
@@ -155,6 +185,8 @@ def _run_sequential_sfm(
     work_dir: Path,
     log_cwd: Path,
     single_camera: bool,
+    mask_path: Path | None = None,
+    filter_stationary: bool = False,
 ) -> tuple[Path | None, int, bool]:
     """針對對稱物體或全域匹配對折之序列拍攝，使用相鄰時序匹配（保留鄰近桌面特徵過渡暗面）+ 首尾閉環配對重建。"""
     import cv2
@@ -167,44 +199,44 @@ def _run_sequential_sfm(
         shutil.rmtree(seq_sparse_root, ignore_errors=True)
     seq_sparse_root.mkdir(parents=True, exist_ok=True)
 
-    _run_cmd(
-        [
-            colmap_bin,
-            "feature_extractor",
-            "--database_path",
-            str(seq_db),
-            "--image_path",
-            str(norm_dir),
-            "--ImageReader.single_camera",
-            "1" if single_camera else "0",
-            "--ImageReader.camera_model",
-            "SIMPLE_RADIAL",
-            "--FeatureExtraction.use_gpu",
-            "0",
-            "--SiftExtraction.peak_threshold",
-            "0.002",
-            "--SiftExtraction.max_num_features",
-            "8192",
-        ],
-        log_cwd,
-    )
-    _run_cmd(
-        [
-            colmap_bin,
-            "sequential_matcher",
-            "--database_path",
-            str(seq_db),
-            "--FeatureMatching.use_gpu",
-            "0",
-            "--SequentialMatching.overlap",
-            "15",
-            "--SequentialMatching.quadratic_overlap",
-            "0",
-            "--SequentialMatching.loop_detection",
-            "0",
-        ],
-        log_cwd,
-    )
+    seq_feat_cmd = [
+        colmap_bin,
+        "feature_extractor",
+        "--database_path",
+        str(seq_db),
+        "--image_path",
+        str(norm_dir),
+        "--ImageReader.single_camera",
+        "1" if single_camera else "0",
+        "--ImageReader.camera_model",
+        "SIMPLE_RADIAL",
+        "--FeatureExtraction.use_gpu",
+        "0",
+        "--SiftExtraction.peak_threshold",
+        "0.002",
+        "--SiftExtraction.max_num_features",
+        "8192",
+    ]
+    if mask_path is not None:
+        seq_feat_cmd.extend(["--ImageReader.mask_path", str(mask_path)])
+    _run_cmd(seq_feat_cmd, log_cwd)
+    seq_match_cmd = [
+        colmap_bin,
+        "sequential_matcher",
+        "--database_path",
+        str(seq_db),
+        "--FeatureMatching.use_gpu",
+        "0",
+        "--SequentialMatching.overlap",
+        "15",
+        "--SequentialMatching.quadratic_overlap",
+        "0",
+        "--SequentialMatching.loop_detection",
+        "0",
+    ]
+    if filter_stationary:
+        seq_match_cmd.extend(["--TwoViewGeometry.filter_stationary_matches", "1"])
+    _run_cmd(seq_match_cmd, log_cwd)
 
     if len(selected_paths) >= 16:
         corr = float(
@@ -360,7 +392,8 @@ def reconstruct_item(
     sessions = {f.session for f in frames}
     resolutions = {(f.width, f.height) for f in frames}
     multi_session = len(sessions) > 1
-    single_camera = len(resolutions) == 1 and not multi_session
+    stationary_camera = _is_stationary_camera(frames, frame_poses)
+    single_camera = len(resolutions) == 1 and (not multi_session or stationary_camera)
 
     _prog("sfm_features", 15)
     db_path = work_dir / "colmap.db"
@@ -387,27 +420,29 @@ def reconstruct_item(
         "--SiftExtraction.max_num_features",
         "8192",
     ]
-    if multi_session:
+    sfm_masks: Path | None = None
+    if multi_session or stationary_camera:
         sfm_masks = work_dir / "sfm_masks"
+        dilate_px = 0 if stationary_camera else 8
         for f in frames:
             _, mask = segment_image(f.out_path)
-            save_colmap_mask(mask, sfm_masks / f"{f.out_path.name}.png", dilate_px=8)
+            save_colmap_mask(mask, sfm_masks / f"{f.out_path.name}.png", dilate_px=dilate_px)
         feat_cmd.extend(["--ImageReader.mask_path", str(sfm_masks)])
 
     _run_cmd(feat_cmd, log_cwd)
 
     _prog("sfm_matching", 25)
-    _run_cmd(
-        [
-            colmap_bin,
-            "exhaustive_matcher",
-            "--database_path",
-            str(db_path),
-            "--FeatureMatching.use_gpu",
-            "0",
-        ],
-        log_cwd,
-    )
+    ex_match_cmd = [
+        colmap_bin,
+        "exhaustive_matcher",
+        "--database_path",
+        str(db_path),
+        "--FeatureMatching.use_gpu",
+        "0",
+    ]
+    if stationary_camera:
+        ex_match_cmd.extend(["--TwoViewGeometry.filter_stationary_matches", "1"])
+    _run_cmd(ex_match_cmd, log_cwd)
 
     _prog("sfm_mapper", 35)
     _run_cmd(
@@ -444,7 +479,14 @@ def reconstruct_item(
         or best_folded
     ):
         seq_sparse, seq_reg, seq_folded = _run_sequential_sfm(
-            colmap_bin, norm_dir, selected_paths, work_dir, log_cwd, single_camera
+            colmap_bin,
+            norm_dir,
+            selected_paths,
+            work_dir,
+            log_cwd,
+            single_camera,
+            mask_path=sfm_masks if (multi_session or stationary_camera) else None,
+            filter_stationary=stationary_camera,
         )
         if seq_sparse is not None and (
             best_sparse is None

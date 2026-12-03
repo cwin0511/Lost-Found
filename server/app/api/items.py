@@ -29,8 +29,8 @@ PUBLIC_STATUSES = {"available", "claim_pending"}
 
 
 class SubmitItemRequest(BaseModel):
-    found_at: datetime
-    location_id: int
+    found_at: datetime | None = None
+    location_id: int | None = None
     storage_slot: str | None = None
     notes: str | None = None
 
@@ -199,10 +199,20 @@ def submit_item(
             detail="至少需上傳一張照片才能送出",
         )
 
-    item.found_at = body.found_at
-    item.location_id = body.location_id
-    item.storage_slot = body.storage_slot
-    item.notes = body.notes
+    final_found_at = body.found_at if body.found_at is not None else item.found_at
+    final_loc_id = body.location_id if body.location_id is not None else item.location_id
+    if final_found_at is None or final_loc_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="首次送出必須填寫拾獲時間與地點",
+        )
+
+    item.found_at = final_found_at
+    item.location_id = final_loc_id
+    if body.storage_slot is not None:
+        item.storage_slot = body.storage_slot
+    if body.notes is not None:
+        item.notes = body.notes
     item.status = "processing"
     item.updated_at = utcnow()
     db.add(item)
@@ -288,6 +298,7 @@ def get_item_status(
         else None,
     }
     if user.role == "admin":
+        res["retake_count"] = item.retake_count
         res["retake_guides"] = item.retake_guides
         res["metrics_json"] = item.metrics_json
     return res
@@ -323,4 +334,36 @@ def start_retake(
         "session": f"R{item.retake_count}",
         "retake_count": item.retake_count,
         "retake_guides": item.retake_guides,
+        "found_at": item.found_at.isoformat() if item.found_at else None,
+        "location_id": item.location_id,
+        "storage_slot": item.storage_slot,
+        "notes": item.notes,
     }
+
+
+@router.post("/{item_id}/publish-photo")
+def publish_item_photo_mode(
+    item_id: str,
+    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_session)],
+):
+    item = db.get(Item, item_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到物品")
+    if item.status != "needs_retake":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="僅「待補拍」狀態之物品可切換照片模式上架",
+        )
+    frames = db.exec(select(ItemFrame).where(ItemFrame.item_id == item_id)).all()
+    if not frames:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="找不到已上傳照片")
+
+    item.status = "processing"
+    item.updated_at = utcnow()
+    db.add(item)
+    job = Job(item_id=item_id, type="publish_photo", status="queued", step="queued", progress=0)
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return {"item_id": item.id, "job_id": job.id, "status": item.status}

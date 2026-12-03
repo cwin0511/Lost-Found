@@ -97,6 +97,7 @@ data class ItemStatusResponse(
     val item_status: String,
     val quality_score: Double? = null,
     val job: JobStatusDto? = null,
+    val retake_count: Int = 0,
     val retake_guides: List<RetakeGuideDto> = emptyList(),
 )
 
@@ -106,6 +107,10 @@ data class StartRetakeResponse(
     val session: String,
     val retake_count: Int,
     val retake_guides: List<RetakeGuideDto> = emptyList(),
+    val found_at: String? = null,
+    val location_id: Int? = null,
+    val storage_slot: String? = null,
+    val notes: String? = null,
 )
 
 @Serializable

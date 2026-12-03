@@ -6,13 +6,16 @@ import json
 from pathlib import Path
 import shutil
 
+import numpy as np
+from PIL import Image, ImageOps
+
 from app.bench.download_co3d import DEFAULT_TEXTURED, DEFAULT_TRANSPARENT, STRESS_ITEMS
 from app.worker.recon import ReconResult, reconstruct_item
 
 
-def _write_reports(rows: list[dict], report_dir: Path) -> None:
+def _write_reports(rows: list[dict], report_dir: Path, report_name: str = "recon_benchmark") -> None:
     report_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = report_dir / "recon_benchmark.csv"
+    csv_path = report_dir / f"{report_name}.csv"
     fieldnames = [
         "category",
         "group",
@@ -62,10 +65,51 @@ def _write_reports(rows: list[dict], report_dir: Path) -> None:
             f"- 有紋理物品達標數（校準門檻：`IoU >= 0.90` 且 `綜合分數 >= 0.75`）：**{len(passed_textured)} / {len(textured_rows)}**",
         ]
     )
-    (report_dir / "recon_benchmark.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    (report_dir / f"{report_name}.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
 
-def run_benchmark(dataset_dir: Path, items: list[str] | None = None) -> list[dict]:
+def _prepare_fastsim_inputs(imgs: list[Path], input_dir: Path, n_frames: int) -> list[Path]:
+    non_blank: list[Path] = []
+    for p in imgs:
+        try:
+            with Image.open(p) as im:
+                gray_mean = float(np.asarray(im.convert("L")).mean())
+                if 8.0 <= gray_mean <= 250.0:
+                    non_blank.append(p)
+        except Exception:
+            continue
+    if not non_blank:
+        non_blank = imgs
+
+    k = min(n_frames, len(non_blank))
+    idxs = np.linspace(0, len(non_blank) - 1, k, dtype=int)
+    shutil.rmtree(input_dir, ignore_errors=True)
+    input_dir.mkdir(parents=True, exist_ok=True)
+
+    prepared: list[Path] = []
+    for out_i, src_i in enumerate(idxs):
+        src = non_blank[int(src_i)]
+        dst = input_dir / f"A_{out_i:03d}.jpg"
+        with Image.open(src) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            w, h = im.size
+            if max(w, h) > 1920:
+                scale = 1920.0 / float(max(w, h))
+                im = im.resize(
+                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                    Image.Resampling.LANCZOS,
+                )
+            im.save(dst, format="JPEG", quality=92)
+        prepared.append(dst)
+    return prepared
+
+
+def run_benchmark(
+    dataset_dir: Path,
+    items: list[str] | None = None,
+    fast_sim: int = 0,
+    report_name: str = "recon_benchmark",
+) -> list[dict]:
     if items is None:
         items = DEFAULT_TEXTURED + DEFAULT_TRANSPARENT + STRESS_ITEMS
 
@@ -87,9 +131,17 @@ def run_benchmark(dataset_dir: Path, items: list[str] | None = None) -> list[dic
             group = "stress_spoked"
         else:
             group = "textured"
-        print(f"\n=== [{group}] {cat} ({len(imgs)} input frames) ===")
-        work_dir = out_root / cat / "work"
-        out_dir = out_root / cat / "out"
+
+        if fast_sim > 0:
+            base_dir = out_root / f"fastsim_{cat}"
+            imgs = _prepare_fastsim_inputs(imgs, base_dir / "input", fast_sim)
+            work_dir = base_dir / "work"
+            out_dir = base_dir / "out"
+        else:
+            work_dir = out_root / cat / "work"
+            out_dir = out_root / cat / "out"
+
+        print(f"\n=== [{group}] {cat} ({len(imgs)} input frames, fast_sim={fast_sim}) ===")
         try:
             res: ReconResult = reconstruct_item(
                 input_images=imgs,
@@ -144,6 +196,10 @@ def run_benchmark(dataset_dir: Path, items: list[str] | None = None) -> list[dic
         (out_dir / "bench_row.json").write_text(json.dumps(row, ensure_ascii=False, indent=2), encoding="utf-8")
         rows.append(row)
 
+    if fast_sim > 0:
+        _write_reports(rows, report_dir, report_name=report_name)
+        return rows
+
     # Merge any existing bench_row.json in canonical 14-item order, refreshing group labels cleanly
     merged: list[dict] = []
     for cat in DEFAULT_TEXTURED + DEFAULT_TRANSPARENT + STRESS_ITEMS:
@@ -157,7 +213,7 @@ def run_benchmark(dataset_dir: Path, items: list[str] | None = None) -> list[dic
             else:
                 entry["group"] = "textured"
             merged.append(entry)
-    _write_reports(merged if merged else rows, report_dir)
+    _write_reports(merged if merged else rows, report_dir, report_name=report_name)
     return rows
 
 
@@ -186,6 +242,8 @@ def main() -> None:
     parser.add_argument("--dataset", default=r"C:\lostfound-data\bench")
     parser.add_argument("--items", default="", help="逗號分隔類別名稱，留空則跑全部 12 類")
     parser.add_argument("--missing-sector-test", action="store_true")
+    parser.add_argument("--fast-sim", type=int, default=0, help="模擬快掃取樣張數（長邊 <=1920）")
+    parser.add_argument("--report-name", default="recon_benchmark", help="輸出報告檔名前綴")
     args = parser.parse_args()
 
     ds = Path(args.dataset)
@@ -194,7 +252,7 @@ def main() -> None:
         return
 
     items = [x.strip() for x in args.items.split(",") if x.strip()] or None
-    run_benchmark(ds, items)
+    run_benchmark(ds, items, fast_sim=args.fast_sim, report_name=args.report_name)
 
 
 if __name__ == "__main__":
