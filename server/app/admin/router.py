@@ -16,6 +16,7 @@ from fastapi.templating import Jinja2Templates
 import jwt
 from sqlmodel import Session, select
 
+from app.apk_http import get_apk_download_url, load_apk_meta, make_qr_base64
 from app.config import get_settings
 from app.db import get_session
 from app.models import AuditLog, Claim, Item, Location, LostReport, User, utcnow
@@ -446,18 +447,18 @@ def admin_apk_page(request: Request, db: Annotated[Session, Depends(get_session)
     admin = _get_admin_user_from_cookie(request, db)
     if admin is None:
         return RedirectResponse(url="/admin/login", status_code=status.HTTP_303_SEE_OTHER)
-    settings = get_settings()
-    apk_file = settings.DATA_DIR / "apk" / "lostfound-release.apk"
-    ver_file = settings.DATA_DIR / "apk" / "version.json"
-    info = json.loads(ver_file.read_text(encoding="utf-8-sig")) if ver_file.is_file() else {}
+    has_apk, apk_mb, info = load_apk_meta()
+    dl_url = get_apk_download_url(request)
     return templates.TemplateResponse(
         request,
         "admin/apk.html",
         {
             "admin": admin,
-            "has_apk": apk_file.is_file(),
-            "apk_mb": round(apk_file.stat().st_size / (1024 * 1024), 2) if apk_file.is_file() else 0,
+            "has_apk": has_apk,
+            "apk_mb": apk_mb,
             "info": info,
+            "dl_url": dl_url,
+            "dl_qr_b64": make_qr_base64(dl_url),
             "csrf": _make_csrf(get_settings().JWT_SECRET, admin.username),
         },
     )
@@ -530,21 +531,17 @@ def admin_export_items_csv(request: Request, db: Annotated[Session, Depends(get_
 
 @router.get("/download", response_class=HTMLResponse)
 def mobile_download_page(request: Request):
-    settings = get_settings()
-    apk_file = settings.DATA_DIR / "apk" / "lostfound-release.apk"
-    ver_file = settings.DATA_DIR / "apk" / "version.json"
-    info = json.loads(ver_file.read_text(encoding="utf-8-sig")) if ver_file.is_file() else {
-        "version_code": 1,
-        "version_name": "1.0.0",
-        "notes": "拾光 Android App",
-    }
+    has_apk, apk_mb, info = load_apk_meta()
+    dl_url = get_apk_download_url(request)
     return templates.TemplateResponse(
         request,
         "admin/download.html",
         {
-            "has_apk": apk_file.is_file(),
-            "apk_mb": round(apk_file.stat().st_size / (1024 * 1024), 2) if apk_file.is_file() else 0,
+            "has_apk": has_apk,
+            "apk_mb": apk_mb,
             "info": info,
+            "dl_url": dl_url,
+            "dl_qr_b64": make_qr_base64(dl_url),
         },
     )
 

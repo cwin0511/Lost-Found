@@ -1,14 +1,17 @@
+import asyncio
 from contextlib import asynccontextmanager
-import ipaddress
+import os
 from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session
+import uvicorn
 
 from app.admin.router import router as admin_router
 from app.api import app_info, auth, claims, files, items, locations, lost_reports, notifications, pair, search, worker
+from app.apk_http import create_apk_http_app, ip_in_cidrs
 from app.config import get_settings
 from app.db import get_engine, init_db
 from app.retention import run_retention_sweep
@@ -19,21 +22,7 @@ def get_client_ip(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
-def _ip_in_cidrs(ip_str: str, cidrs: list[str]) -> bool:
-    try:
-        addr = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return False
-    for cidr in cidrs:
-        try:
-            if addr in ipaddress.ip_network(cidr, strict=False):
-                return True
-        except ValueError:
-            continue
-    return False
-
-
-import asyncio
+_ip_in_cidrs = ip_in_cidrs
 
 
 async def _daily_retention_loop() -> None:
@@ -56,10 +45,31 @@ async def lifespan(_: FastAPI):
     except Exception:
         pass
     task = asyncio.create_task(_daily_retention_loop())
+
+    apk_server: uvicorn.Server | None = None
+    apk_task: asyncio.Task | None = None
+    settings = get_settings()
+    if os.environ.get("PYTEST_CURRENT_TEST") is None and settings.APK_HTTP_PORT > 0:
+        cfg = uvicorn.Config(
+            create_apk_http_app(),
+            host="0.0.0.0",
+            port=settings.APK_HTTP_PORT,
+            log_level="info",
+        )
+        apk_server = uvicorn.Server(cfg)
+        apk_task = asyncio.create_task(apk_server.serve())
+
     try:
         yield
     finally:
         task.cancel()
+        if apk_server is not None:
+            apk_server.should_exit = True
+        if apk_task is not None:
+            try:
+                await apk_task
+            except Exception:
+                pass
 
 
 def create_app() -> FastAPI:

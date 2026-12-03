@@ -12,6 +12,7 @@ class Settings(BaseSettings):
 
     DATA_DIR: Path = Path(r"C:\lostfound-data")
     PORT: int = 8443
+    APK_HTTP_PORT: int = 8880
     LAN_URL: str = ""
     WAN_HOST: str = ""
     PUBLIC_IP: str = ""

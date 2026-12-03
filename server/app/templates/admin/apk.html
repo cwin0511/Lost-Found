@@ -5,7 +5,17 @@
   {% if has_apk %}
   <p><strong>目前已發佈 APK：</strong>v{{ info.get('version_name','1.0.0') }}（code {{ info.get('version_code',1) }}，大小 {{ apk_mb }} MB）</p>
   <p>更新說明：{{ info.get('notes','') }}</p>
-  <a class="btn" href="/download" target="_blank">開啟手機內網下載頁 /download</a>
+  <div style="display:flex;flex-wrap:wrap;gap:20px;align-items:center;margin:14px 0;">
+    <div style="text-align:center;">
+      <img src="data:image/png;base64,{{ dl_qr_b64 }}" alt="APK Download QR" style="width:180px;height:180px;border:1px solid #e2e8f0;border-radius:10px;" /><br>
+      <a class="btn" style="margin-top:8px;" href="data:image/png;base64,{{ dl_qr_b64 }}" download="shiguang-apk-qr.png">下載 QR 圖片</a>
+    </div>
+    <div>
+      <p style="margin:0 0 8px 0;"><strong>手機掃碼下載網址（區網 HTTP，免憑證阻擋）：</strong></p>
+      <p style="margin:0 0 12px 0;"><code>{{ dl_url }}</code></p>
+      <a class="btn" href="{{ dl_url }}" target="_blank">開啟手機內網下載頁</a>
+    </div>
+  </div>
   {% else %}
   <p>尚未上傳 APK，請上傳已簽章的 `app-release.apk`。</p>
   {% endif %}
