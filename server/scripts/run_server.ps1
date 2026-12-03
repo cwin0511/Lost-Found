@@ -3,7 +3,7 @@ $ServerDir = Split-Path -Parent $PSScriptRoot
 Set-Location $ServerDir
 $env:Path = "$env:USERPROFILE\.local\bin;$env:LOCALAPPDATA\Microsoft\WinGet\Links;" + $env:Path
 
-$DataDir = "D:\lostfound-data"
+$DataDir = "C:\lostfound-data"
 $Port = "8443"
 if (Test-Path ".env") {
     Get-Content ".env" | ForEach-Object {

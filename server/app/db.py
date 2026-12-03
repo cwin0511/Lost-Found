@@ -35,6 +35,15 @@ def init_db() -> None:
 
     engine = get_engine()
     SQLModel.metadata.create_all(engine)
+    with engine.begin() as conn:
+        cols = {
+            row[1]
+            for row in conn.exec_driver_sql("PRAGMA table_info(item)").fetchall()
+        }
+        if "retake_guides" not in cols:
+            conn.exec_driver_sql("ALTER TABLE item ADD COLUMN retake_guides JSON")
+        if "metrics_json" not in cols:
+            conn.exec_driver_sql("ALTER TABLE item ADD COLUMN metrics_json JSON")
 
 
 def get_session() -> Generator[Session, None, None]:

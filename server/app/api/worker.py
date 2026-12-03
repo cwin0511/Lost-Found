@@ -28,6 +28,8 @@ ALLOWED_ITEM_UPDATE_FIELDS = {
     "quality_score",
     "render_mode",
     "retake_count",
+    "retake_guides",
+    "metrics_json",
 }
 
 

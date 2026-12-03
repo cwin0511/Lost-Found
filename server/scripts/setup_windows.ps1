@@ -6,7 +6,7 @@ Set-Location $ServerDir
 $env:Path = "$env:USERPROFILE\.local\bin;$env:LOCALAPPDATA\Microsoft\WinGet\Links;" + $env:Path
 
 # 1. 建立資料目錄
-$DataDir = "D:\lostfound-data"
+$DataDir = "C:\lostfound-data"
 if (Test-Path ".env") {
     $line = Get-Content ".env" | Where-Object { $_ -match "^DATA_DIR=" } | Select-Object -First 1
     if ($line) { $DataDir = ($line -split "=", 2)[1].Trim() }

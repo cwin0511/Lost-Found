@@ -55,6 +55,8 @@ class Item(SQLModel, table=True):
     quality_score: float | None = Field(default=None)
     render_mode: str | None = Field(default=None)  # mesh | photo
     retake_count: int = Field(default=0)
+    retake_guides: list[dict[str, Any]] = Field(default_factory=list, sa_column=Column(JSON))
+    metrics_json: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON))
 
 
 class ItemFrame(SQLModel, table=True):

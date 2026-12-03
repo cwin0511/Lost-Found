@@ -10,7 +10,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    DATA_DIR: Path = Path(r"D:\lostfound-data")
+    DATA_DIR: Path = Path(r"C:\lostfound-data")
     PORT: int = 8443
     LAN_URL: str = ""
     WAN_HOST: str = ""

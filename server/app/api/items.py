@@ -63,6 +63,8 @@ def _serialize_item(item: Item, is_admin: bool) -> dict[str, Any]:
         data["created_by"] = item.created_by
         data["caption"] = item.caption
         data["brand_text"] = item.brand_text
+        data["retake_guides"] = item.retake_guides
+        data["metrics_json"] = item.metrics_json
     else:
         data["caption"] = None if item.is_sensitive else item.caption
         data["brand_text"] = None if item.is_sensitive else item.brand_text
@@ -270,7 +272,7 @@ def get_item_status(
     job = db.exec(
         select(Job).where(Job.item_id == item_id).order_by(Job.id.desc())  # type: ignore[union-attr]
     ).first()
-    return {
+    res: dict[str, Any] = {
         "item_id": item.id,
         "item_status": item.status,
         "quality_score": item.quality_score,
@@ -283,4 +285,41 @@ def get_item_status(
         }
         if job
         else None,
+    }
+    if user.role == "admin":
+        res["retake_guides"] = item.retake_guides
+        res["metrics_json"] = item.metrics_json
+    return res
+
+
+@router.post("/{item_id}/retake")
+def start_retake(
+    item_id: str,
+    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_session)],
+):
+    item = db.get(Item, item_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到物品")
+    if item.status != "needs_retake":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="目前狀態不需補拍或不可啟動補拍",
+        )
+    if item.retake_count >= 2:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="已達補拍次數上限（最多 2 次）",
+        )
+
+    item.retake_count += 1
+    item.updated_at = utcnow()
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return {
+        "item_id": item.id,
+        "session": f"R{item.retake_count}",
+        "retake_count": item.retake_count,
+        "retake_guides": item.retake_guides,
     }
