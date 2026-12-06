@@ -34,6 +34,12 @@ class FakeEmbedder:
             return np.array([[0.3], [0.2]], dtype=np.float32)
         if texts == ["物品上掛有吊飾掛繩或鑰匙圈", "沒有附掛任何吊飾或掛繩的物品"]:
             return np.array([[0.2], [0.3]], dtype=np.float32)
+        if (
+            len(texts) == 12
+            or len(texts) == 3
+            or texts == [desc for _, _, desc in features._OFFLINE_SUBCLASS_PROTOTYPES]
+        ):
+            return np.full((len(texts), 1), 0.25, dtype=np.float32)
         raise AssertionError(f"Unexpected prompts: {texts}")
 
 
@@ -93,3 +99,37 @@ def test_search_tags_drop_conflicting_subcategory_and_keep_canonical_terms():
     assert "帽子" not in result["tags"]
     assert "分類待確認" in result["tags"]
     assert "黑色" in result["tags"]
+
+
+def test_bottom_up_prototype_resolves_weak_category_prompt(monkeypatch):
+    class ProtoFakeEmbedder:
+        def encode_images(self, images):
+            return np.ones((len(images), 1), dtype=np.float32)
+
+        def encode_text(self, texts):
+            if texts == [f"這是一個{c}" for c in features.CATEGORIES]:
+                return np.array([[0.305 if c == "其他" else 0.300] for c in features.CATEGORIES], dtype=np.float32)
+            if texts == [desc for _, _, desc in features._OFFLINE_SUBCLASS_PROTOTYPES]:
+                return np.array(
+                    [[0.46 if sub == "馬克杯" else 0.25] for _, sub, _ in features._OFFLINE_SUBCLASS_PROTOTYPES],
+                    dtype=np.float32,
+                )
+            if texts == [f"這是一個{s}" for s in features.SUBCATEGORIES["水壺雨傘"]]:
+                return np.array(
+                    [[0.42 if s == "馬克杯" else 0.28] for s in features.SUBCATEGORIES["水壺雨傘"]],
+                    dtype=np.float32,
+                )
+            return np.full((len(texts), 1), 0.25, dtype=np.float32)
+
+    monkeypatch.setattr(features, "get_embedder", lambda: ProtoFakeEmbedder())
+    res = features._offline_clip_extract([Image.new("RGB", (32, 32), (80, 60, 40))], ["棕色"], "", False)
+    assert res["category"] == "水壺雨傘"
+    assert res["subcategory"] == "馬克杯"
+
+
+def test_clean_brand_text_filters_noise():
+    assert features._extract_clean_brand_text("580ml 原翠 日式綠茶") == "原翠"
+    assert features._extract_clean_brand_text("FREITAG'") == "FREITAG"
+    assert features._extract_clean_brand_text("LogiLink.") == "LogiLink"
+    assert features._extract_clean_brand_text("X（E SS AM WIKIPED Driver'sLicence") is None
+

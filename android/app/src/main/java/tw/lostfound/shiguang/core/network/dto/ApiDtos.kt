@@ -50,6 +50,9 @@ data class CategoriesResponse(
 data class CreateItemResponse(val id: String)
 
 @Serializable
+data class DeleteItemResponse(val deleted: Boolean = true, val item_id: String = "")
+
+@Serializable
 data class UploadFrameResponse(
     val status: String,
     val filename: String,
@@ -176,6 +179,13 @@ data class NarrowQuestionDto(
 )
 
 @Serializable
+data class AnsweredStepDto(
+    val attribute: String,
+    val question: String = "",
+    val answer: String,
+)
+
+@Serializable
 data class SearchResponseDto(
     val session_id: String,
     val items: List<ItemDto>,
@@ -185,6 +195,18 @@ data class SearchResponseDto(
     val extracted_keywords: List<String> = emptyList(),
     val total_candidates: Int = 0,
     val can_back: Boolean = false,
+    val answered_steps: List<AnsweredStepDto> = emptyList(),
+    val ai_assist_pending: Boolean = false,
+)
+
+@Serializable
+data class AiAssistResponseDto(
+    val session_id: String,
+    val provider_badge: String = "",
+    val intent_hint: String = "",
+    val suggested_categories: List<String> = emptyList(),
+    val suggested_keywords: List<String> = emptyList(),
+    val ai_question: NarrowQuestionDto? = null,
 )
 
 @Serializable
@@ -205,11 +227,19 @@ data class ClaimDto(
     val item_id: String,
     val user_id: Int,
     val claimant_name: String? = null,
+    val answers: Map<String, String> = emptyMap(),
     val status: String,
     val admin_note: String? = null,
     val created_at: String,
     val item_category: String? = null,
     val item_subcategory: String? = null,
+    val item_status: String? = null,
+)
+
+@Serializable
+data class ClaimReviewRequestDto(
+    val decision: String,
+    val admin_note: String? = null,
 )
 
 @Serializable

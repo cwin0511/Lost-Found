@@ -8,7 +8,14 @@
     {% if has_glb %}
     <model-viewer src="/admin/items/{{ item.id }}/file/model_full.glb" auto-rotate camera-controls shadow-intensity="1" style="width:100%;height:380px;background:#e2e8f0;border-radius:12px;"></model-viewer>
     {% else %}
-    <img src="/admin/items/{{ item.id }}/file/photo.png" style="width:100%;max-height:360px;object-fit:contain;background:#f1f5f9;border-radius:12px;" />
+    <img id="admin-main-photo" src="/admin/items/{{ item.id }}/file/{{ photos[0] if photos else 'photo.png' }}" style="width:100%;max-height:360px;object-fit:contain;background:#f1f5f9;border-radius:12px;" />
+    {% if photos|length > 1 %}
+    <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
+      {% for p in photos %}
+      <img src="/admin/items/{{ item.id }}/file/{{ p }}" onclick="document.getElementById('admin-main-photo').src=this.src" style="width:64px;height:64px;object-fit:contain;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:8px;cursor:pointer;padding:2px;" />
+      {% endfor %}
+    </div>
+    {% endif %}
     {% endif %}
   </div>
   <div class="card">
@@ -18,6 +25,30 @@
     <p><strong>顏色／材質：</strong>{{ (item.colors or [])|join('、') }} / {{ item.material or '-' }}</p>
     <p><strong>品牌／OCR（僅管理員可見）：</strong>{{ item.brand_text or '-' }} / {{ item.ocr_text or '-' }}</p>
     <p><strong>AI 描述：</strong>{{ item.caption or '-' }}</p>
+    {% set mj = item.metrics_json or {} %}
+    <p>
+      <strong>AI 特徵分析來源：</strong><code>{{ mj.get('analyzer_source', '-') }}</code>
+      {% if mj.get('vlm_confidence') is not none %}
+        <span class="badge" style="background:#ccfbf1;color:#115e59;">信心 {{ (mj.get('vlm_confidence') * 100)|round|int }}%</span>
+      {% endif %}
+      {% if mj.get('seg_quality') == 'fallback' %}
+        <span class="badge" style="background:#fef3c7;color:#92400e;">去背異常已回退原圖</span>
+      {% elif mj.get('seg_quality') == 'ok' %}
+        <span class="badge" style="background:#ecfdf5;color:#065f46;">去背正常</span>
+      {% endif %}
+      {% if mj.get('cross_verified') %}
+        <span class="badge" style="background:#e0f2fe;color:#075985;">雙模型覆核</span>
+      {% endif %}
+      {% if mj.get('needs_review') %}
+        <span class="badge" style="background:#fee2e2;color:#991b1b;">建議人工複核</span>
+      {% endif %}
+      {% if mj.get('analyzer_error') %}
+        <span style="color:var(--danger);font-size:12px;">（退回原因：{{ mj.get('analyzer_error') }}）</span>
+      {% endif %}
+    </p>
+    {% if mj.get('visual_evidence') %}
+    <p><strong>AI 視覺佐證：</strong>{% for ev in mj.get('visual_evidence') %}<span class="badge" style="background:#f1f5f9;color:#334155;margin-right:4px;">{{ ev }}</span>{% endfor %}</p>
+    {% endif %}
     <p><strong>核對線索（僅管理員可見）：</strong>{{ item.claim_hint or '-' }}</p>
     <p><strong>內部備註：</strong>{{ item.notes or '-' }}</p>
     {% if item.retake_guides %}
@@ -26,17 +57,23 @@
       <ul>{% for g in item.retake_guides %}<li>{{ g.sector }} {{ g.elevation }}：{{ g.hint }}</li>{% endfor %}</ul>
     </div>
     {% endif %}
-    <form method="post" action="/admin/items/{{ item.id }}/status" style="display:flex;gap:8px;align-items:center;">
-      <input type="hidden" name="csrf_token" value="{{ csrf }}" />
-      <select name="new_status">
-        <option value="available">待認領 (available)</option>
-        <option value="needs_retake">需補拍 (needs_retake)</option>
-        <option value="failed">處理失敗 (failed)</option>
-        <option value="returned">已領回 (returned)</option>
-        <option value="expired">逾期下架 (expired)</option>
-      </select>
-      <button type="submit" class="btn">更新狀態</button>
-    </form>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <form method="post" action="/admin/items/{{ item.id }}/status" style="display:flex;gap:8px;align-items:center;margin:0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+        <select name="new_status">
+          <option value="available">待認領 (available)</option>
+          <option value="needs_retake">需補拍 (needs_retake)</option>
+          <option value="failed">處理失敗 (failed)</option>
+          <option value="returned">已領回 (returned)</option>
+          <option value="expired">逾期下架 (expired)</option>
+        </select>
+        <button type="submit" class="btn">更新狀態</button>
+      </form>
+      <form method="post" action="/admin/items/{{ item.id }}/delete" style="margin:0;" onsubmit="return confirm('確定要永久移除此物品與所有照片？此動作無法復原。');">
+        <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+        <button type="submit" class="btn btn-danger">永久移除</button>
+      </form>
+    </div>
   </div>
 </div>
 {% if has_compare %}

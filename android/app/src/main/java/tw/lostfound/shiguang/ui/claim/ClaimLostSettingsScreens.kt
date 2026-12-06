@@ -3,16 +3,20 @@ package tw.lostfound.shiguang.ui.claim
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -20,6 +24,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -65,6 +70,41 @@ class MiscViewModel @Inject constructor(
 
     private val _matchedIds = MutableStateFlow<List<String>>(emptyList())
     val matchedIds = _matchedIds.asStateFlow()
+
+    private val _claims = MutableStateFlow<List<ClaimDto>>(emptyList())
+    val claims = _claims.asStateFlow()
+
+    fun loadClaims() {
+        viewModelScope.launch {
+            _busy.value = true
+            runCatching { api.listClaims() }
+                .onSuccess { _claims.value = it.claims }
+                .onFailure { _message.value = "載入認領申請失敗：${it.message}" }
+            _busy.value = false
+        }
+    }
+
+    fun reviewClaim(claimId: Int, decision: String, adminNote: String?) {
+        viewModelScope.launch {
+            _busy.value = true
+            _message.value = null
+            runCatching {
+                api.reviewClaim(
+                    claimId,
+                    ClaimReviewRequestDto(
+                        decision = decision,
+                        admin_note = adminNote?.takeIf { it.isNotBlank() },
+                    ),
+                )
+            }
+                .onSuccess {
+                    _message.value = if (decision == "approved") "已核准該認領申請並通知失主" else "已駁回該認領申請"
+                    loadClaims()
+                }
+                .onFailure { _message.value = "審核失敗：${it.message}" }
+            _busy.value = false
+        }
+    }
 
     fun loadNotifications() {
         viewModelScope.launch {
@@ -351,7 +391,7 @@ fun SettingsScreen(
             OutlinedButton(onClick = { ColorOsHelper.openBatteryOptimizationSettings(ctx) }, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Default.BatteryAlert, null)
                 Spacer(Modifier.width(8.dp))
-                Text("OnePlus / ColorOS 背景省電白名單設定")
+                Text("背景省電白名單設定")
             }
 
             OutlinedButton(onClick = onRepair, modifier = Modifier.fillMaxWidth()) {
@@ -368,6 +408,165 @@ fun SettingsScreen(
                 Icon(Icons.Default.Logout, null)
                 Spacer(Modifier.width(8.dp))
                 Text("登出")
+            }
+        }
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ClaimReviewScreen(
+    onBack: () -> Unit,
+    onOpenItem: (String) -> Unit,
+    vm: MiscViewModel = hiltViewModel(),
+) {
+    val allClaims by vm.claims.collectAsState()
+    val busy by vm.busy.collectAsState()
+    val msg by vm.message.collectAsState()
+    var pendingOnly by remember { mutableStateOf(true) }
+
+    LaunchedEffect(Unit) { vm.loadClaims() }
+
+    val visibleClaims = if (pendingOnly) allClaims.filter { it.status == "pending" } else allClaims
+    val pendingCount = allClaims.count { it.status == "pending" }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("管理員認領審核") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") }
+                },
+            )
+        },
+    ) { pad ->
+        Column(modifier = Modifier.padding(pad).fillMaxSize()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = pendingOnly,
+                    onClick = { pendingOnly = true },
+                    label = { Text("待審核 ($pendingCount)") },
+                )
+                FilterChip(
+                    selected = !pendingOnly,
+                    onClick = { pendingOnly = false },
+                    label = { Text("全部申請 (${allClaims.size})") },
+                )
+            }
+            if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            if (msg != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                ) {
+                    Text(msg.orEmpty(), modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+
+            if (!busy && visibleClaims.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.FactCheck, contentDescription = null, modifier = Modifier.size(44.dp), tint = MaterialTheme.colorScheme.primary)
+                        Text(if (pendingOnly) "目前沒有待審核的認領申請" else "尚無認領申請紀錄", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(visibleClaims, key = { it.id }) { claim ->
+                        var note by remember(claim.id) { mutableStateOf(claim.admin_note ?: "") }
+                        val itemTitle = claim.item_subcategory ?: claim.item_category ?: "待核對失物"
+                        val statusLabel = when (claim.status) {
+                            "pending" -> "待審核"
+                            "approved" -> "已核准"
+                            "rejected" -> "已駁回"
+                            else -> claim.status
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                            shadowElevation = 1.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(itemTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                        Text(
+                                            "申請人：${claim.claimant_name ?: "使用者 #${claim.user_id}"} · ${claim.created_at.take(16).replace("T", " ")}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    AssistChip(onClick = {}, label = { Text(statusLabel) })
+                                }
+
+                                if (claim.answers.isNotEmpty()) {
+                                    Surface(color = Color(0xFFF8FAFC), shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            claim.answers.forEach { (k, v) ->
+                                                Text("$k：$v", style = MaterialTheme.typography.bodyMedium)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                OutlinedButton(
+                                    onClick = { onOpenItem(claim.item_id) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("查看失物照片與隱藏線索")
+                                }
+
+                                if (claim.status == "pending") {
+                                    OutlinedTextField(
+                                        value = note,
+                                        onValueChange = { note = it },
+                                        label = { Text("審核備註（選填）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                        OutlinedButton(
+                                            onClick = { vm.reviewClaim(claim.id, "rejected", note) },
+                                            enabled = !busy,
+                                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("駁回")
+                                        }
+                                        Button(
+                                            onClick = { vm.reviewClaim(claim.id, "approved", note) },
+                                            enabled = !busy,
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("核准領回")
+                                        }
+                                    }
+                                } else if (!claim.admin_note.isNullOrBlank()) {
+                                    Text("管理員備註：${claim.admin_note}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

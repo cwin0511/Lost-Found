@@ -167,18 +167,40 @@ def ensure_u2net_home() -> Path:
     return model_dir
 
 
-def get_rembg_session(model_name: str = "isnet-general-use") -> Any:
+# Default to isnet-general-use: fast (<0.5s) on DirectML without VRAM/RAM OOM alongside 12B Ollama models
+# (birefnet-general-lite 1024x1024 FP32 can spike >6GB VRAM/RAM on 16GB hosts).
+DEFAULT_REMBG_MODEL = "isnet-general-use"
+
+
+def get_rembg_session(model_name: str = DEFAULT_REMBG_MODEL) -> Any:
     ensure_u2net_home()
     if model_name not in _SESSION_CACHE:
         from rembg import new_session
 
-        session = new_session(
-            model_name,
-            providers=["DmlExecutionProvider", "CPUExecutionProvider"],
-        )
+        try:
+            session = new_session(
+                model_name,
+                providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+            )
+            chosen = model_name
+        except Exception as exc:
+            if model_name == "isnet-general-use":
+                raise
+            logger.warning(
+                "rembg model %s failed to initialize (%s: %s); falling back to isnet-general-use",
+                model_name,
+                type(exc).__name__,
+                exc,
+            )
+            session = new_session(
+                "isnet-general-use",
+                providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+            )
+            chosen = "isnet-general-use"
         _SESSION_CACHE[model_name] = session
         logger.info(
-            "rembg ONNX session providers (available/order, not per-node placement): %s",
+            "rembg ONNX session model=%s providers=%s",
+            chosen,
             _session_providers(session),
         )
     return _SESSION_CACHE[model_name]
@@ -261,9 +283,74 @@ def clean_foreground_mask(alpha: np.ndarray) -> np.ndarray:
     return (keep * 255).astype(np.uint8)
 
 
+def assess_mask_quality(mask: np.ndarray) -> dict[str, Any]:
+    """Evaluate foreground mask geometry to catch shattered or failed cutouts before VLM."""
+    h, w = mask.shape[:2]
+    fg = mask >= 128
+    fg_ratio = float(fg.mean()) if h > 0 and w > 0 else 0.0
+    if not fg.any():
+        return {"fg_ratio": 0.0, "bbox_fill": 0.0, "quality": "fallback"}
+    ys, xs = np.where(fg)
+    bw = max(1, int(xs.max()) - int(xs.min()) + 1)
+    bh = max(1, int(ys.max()) - int(ys.min()) + 1)
+    bbox_fill = float(fg.sum()) / float(bw * bh)
+    quality = "ok" if (0.025 <= fg_ratio <= 0.96 and bbox_fill >= 0.12) else "fallback"
+    return {
+        "fg_ratio": round(fg_ratio, 4),
+        "bbox_fill": round(bbox_fill, 4),
+        "quality": quality,
+    }
+
+
+def make_center_fallback_mask(shape: tuple[int, int]) -> np.ndarray:
+    h, w = shape
+    m = np.zeros((h, w), dtype=np.uint8)
+    y0, y1 = max(1, int(h * 0.08)), max(2, int(h * 0.92))
+    x0, x1 = max(1, int(w * 0.08)), max(2, int(w * 0.92))
+    m[y0:y1, x0:x1] = 255
+    return m
+
+
+def decontaminate_foreground_edges(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Remove background color bleed along the 2px foreground contour using eroded inner-core pixels."""
+    fg = (mask >= 128).astype(np.uint8)
+    if int(fg.sum()) < 200:
+        return rgb
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    core = cv2.erode(fg, k) > 0
+    if int(core.sum()) < 64:
+        return rgb
+    ring = (fg > 0) & (~core)
+    if not ring.any():
+        return rgb
+    from scipy.ndimage import distance_transform_edt
+
+    indices = distance_transform_edt(~core, return_distances=False, return_indices=True)
+    out = rgb.copy()
+    out[ring] = rgb[indices[0][ring], indices[1][ring]]
+    return out
+
+
+def auto_white_balance(rgb: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray:
+    """Bounded Gray-World white balance (gains clamped to [0.85, 1.18]) for analysis copies."""
+    arr = rgb.astype(np.float32)
+    if mask is not None and mask.shape[:2] == rgb.shape[:2]:
+        fg = mask >= 128
+        sample = arr[fg] if int(fg.sum()) >= 64 else arr.reshape(-1, 3)
+    else:
+        sample = arr.reshape(-1, 3)
+    means = sample.mean(axis=0)
+    gray = float(means.mean())
+    if gray < 12.0 or gray > 245.0:
+        return rgb
+    gains = np.clip(gray / np.maximum(means, 1.0), 0.85, 1.18)
+    balanced = np.clip(arr * gains.reshape(1, 1, 3), 0, 255).astype(np.uint8)
+    return balanced
+
+
 def segment_image(
     image_path: Path,
-    model_name: str = "isnet-general-use",
+    model_name: str = DEFAULT_REMBG_MODEL,
     timings_ms: dict[str, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """去背並回傳 (rgb_uint8, mask_uint8[0|255])。"""

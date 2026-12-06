@@ -27,7 +27,13 @@ class Settings(BaseSettings):
     WORKER_TOKEN: str = "dev-worker-token-change-me"
     MAX_FRAME_MB: int = 15
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    AI_PROVIDER_MODE: str = "auto_ollama_first"
+    OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
+    OLLAMA_TEXT_MODEL: str = "gemma4:12b"
+    OLLAMA_VISION_MODEL: str = "gemma4:12b"
+    OLLAMA_KEEP_ALIVE: str = "60m"
+    OLLAMA_TIMEOUT_SEC: int = 45
     COLMAP_BIN: str = ""
     COLMAP_GPU: Literal["auto", "on", "off"] = "auto"
     OPENMVS_DIR: str = ""

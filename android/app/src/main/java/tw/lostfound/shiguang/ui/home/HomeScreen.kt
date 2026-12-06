@@ -8,17 +8,21 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PostAdd
 import androidx.compose.material.icons.filled.Search
@@ -80,6 +84,9 @@ class HomeViewModel @Inject constructor(
     private val _retakeItems = MutableStateFlow<List<ItemDto>>(emptyList())
     val retakeItems = _retakeItems.asStateFlow()
 
+    private val _pendingClaims = MutableStateFlow(0)
+    val pendingClaims = _pendingClaims.asStateFlow()
+
     private val _unreadNotifs = MutableStateFlow(0)
     val unreadNotifs = _unreadNotifs.asStateFlow()
 
@@ -96,6 +103,8 @@ class HomeViewModel @Inject constructor(
             if (prefs.getSessionOnce().isAdmin) {
                 runCatching { api.listItems(status = "needs_retake", limit = 10) }
                     .onSuccess { _retakeItems.value = it.items }
+                runCatching { api.listClaims() }
+                    .onSuccess { _pendingClaims.value = it.claims.count { c -> c.status == "pending" } }
             }
             runCatching { api.listNotifications() }
                 .onSuccess { _unreadNotifs.value = it.unread_count }
@@ -223,12 +232,14 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onOpenItemDetail: (String) -> Unit,
     onOpenRetakeItem: (String) -> Unit,
+    onOpenClaimReview: () -> Unit = {},
     vm: HomeViewModel = hiltViewModel(),
 ) {
     val ctx = LocalContext.current
     val session by vm.sessionState.collectAsState(initial = SessionState())
     val recent by vm.recentItems.collectAsState()
     val retakes by vm.retakeItems.collectAsState()
+    val pendingClaims by vm.pendingClaims.collectAsState()
     val unread by vm.unreadNotifs.collectAsState()
     val latestApk by vm.latestApk.collectAsState()
     val downloadingApk by vm.downloadingApk.collectAsState()
@@ -250,7 +261,7 @@ fun HomeScreen(
             onDismissRequest = { vm.dismissColorOsGuide() },
             title = { Text("保持即時比對推播不中斷") },
             text = {
-                Text("ColorOS / Android 背景會休眠未加入白名單的連線。建議允許本 App「忽略電池最佳化 / 允許背景執行」與「自啟動」，以便即時收到失物配對通知。")
+                Text("系統背景可能會休眠未加入白名單的連線。建議允許本 App「忽略電池最佳化 / 允許背景執行」，以便即時收到失物配對通知。")
             },
             confirmButton = {
                 Button(onClick = {
@@ -351,46 +362,103 @@ fun HomeScreen(
                 }
             }
 
-            // Feature 1: 掃描歸檔
-            HeroModeCard(
-                title = "掃描歸檔",
-                subtitle = if (session.isAdmin) "拍攝 4–6 張不同角度照片 → 自動去背、辨識特徵並快速建檔" else "管理員專用功能：拍攝多角度物品照片並自動處理",
-                badgeText = if (retakes.isNotEmpty()) "${retakes.size} 件待補拍" else null,
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = Color.White,
-                icon = Icons.Default.CameraAlt,
-                enabled = session.isAdmin,
-                animProgress = card1Anim.value,
-                onClick = onStartScan,
-            )
-
-            // Feature 2: 失物招領
-            HeroModeCard(
-                title = "失物招領",
-                subtitle = "輸入關鍵字或照片 → 確認外觀特徵、逐步縮小搜尋範圍 → 查看照片並認領",
-                badgeText = if (recent.isNotEmpty()) "${recent.size}+ 件待認領" else null,
-                containerColor = Color(0xFF1E293B),
-                contentColor = Color.White,
-                icon = Icons.Default.Search,
-                enabled = true,
-                animProgress = card2Anim.value,
+            // Top Quick-Search Pill (instant entry to SearchScreen)
+            Surface(
                 onClick = onOpenSearch,
-            )
-
-            // Lost report quick action
-            OutlinedCard(
-                onClick = onOpenLostReport,
-                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(25.dp),
+                color = Color.White,
+                border = BorderStroke(1.dp, Color(0xFFCBD5E1)),
+                shadowElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth().height(50.dp),
             ) {
                 Row(
-                    modifier = Modifier.padding(16.dp),
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(Icons.Default.PostAdd, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("填寫遺失登記（自動推播比對）", style = MaterialTheme.typography.titleMedium)
-                        Text("登記遺失物描述與照片，新物件入庫時自動為您比對並即時通知", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Icon(Icons.Default.Search, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Text(
+                        "搜尋失物名稱、顏色或「喝水的」…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFF94A3B8),
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Surface(color = Color(0xFFF0FDFA), shape = CircleShape) {
+                        Icon(
+                            Icons.Default.CameraAlt,
+                            contentDescription = "拍照搜圖",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(7.dp).size(17.dp),
+                        )
+                    }
+                }
+            }
+
+            // 2-Column Bento Primary Actions (compact to elevate recent items above the fold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (session.isAdmin) {
+                    BentoActionCard(
+                        title = "掃描歸檔",
+                        subtitle = if (retakes.isNotEmpty()) "${retakes.size} 件待補拍" else "拍照自動去背建檔",
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = Color.White,
+                        icon = Icons.Default.CameraAlt,
+                        animProgress = card1Anim.value,
+                        onClick = onStartScan,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    BentoActionCard(
+                        title = "失物招領",
+                        subtitle = if (recent.isNotEmpty()) "${recent.size}+ 件待認領" else "以圖／關鍵字搜尋",
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = Color.White,
+                        icon = Icons.Default.Search,
+                        animProgress = card1Anim.value,
+                        onClick = onOpenSearch,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                BentoActionCard(
+                    title = "遺失登記",
+                    subtitle = "新物件入庫自動推播",
+                    containerColor = Color(0xFF1E293B),
+                    contentColor = Color.White,
+                    icon = Icons.Default.PostAdd,
+                    animProgress = card2Anim.value,
+                    onClick = onOpenLostReport,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            if (session.isAdmin) {
+                Surface(
+                    onClick = onOpenClaimReview,
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, if (pendingClaims > 0) MaterialTheme.colorScheme.primary else Color(0xFFE2E8F0)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Icon(Icons.Default.FactCheck, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Column {
+                                Text("管理員認領審核", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text("核對失主特徵與審核領回申請", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        if (pendingClaims > 0) {
+                            Badge { Text("$pendingClaims") }
+                        }
                     }
                 }
             }
@@ -412,22 +480,61 @@ fun HomeScreen(
             }
 
             if (recent.isNotEmpty()) {
-                Text("最新入庫待認領物品", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("最新入庫待認領物品", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    TextButton(onClick = onOpenSearch) { Text("查看全部") }
+                }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(recent, key = { it.id }) { item ->
-                        ElevatedCard(
+                        val title = item.subcategory ?: item.category ?: item.caption?.take(12) ?: "待認領失物"
+                        val primaryColor = item.colors.firstOrNull()
+                        val swatchColor = homeColorSwatch(primaryColor)
+                        Surface(
                             modifier = Modifier.width(156.dp).clickable { onOpenItemDetail(item.id) },
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                            shadowElevation = 1.dp,
                         ) {
                             Column {
-                                AsyncImage(
-                                    model = "${PLACEHOLDER_BASE_URL}api/items/${item.id}/files/thumb.jpg",
-                                    contentDescription = item.subcategory ?: item.category,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxWidth().height(124.dp).background(Color(0xFFF1F5F9)),
-                                )
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    Text(item.subcategory ?: item.category ?: "拾獲物", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(item.colors.joinToString(" / ").ifBlank { "查看物品照片" }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(1f)
+                                        .background(Color(0xFFF4F6F8))
+                                        .padding(8.dp),
+                                ) {
+                                    AsyncImage(
+                                        model = "${PLACEHOLDER_BASE_URL}api/items/${item.id}/files/thumb.jpg",
+                                        contentDescription = title,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        if (swatchColor != null) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(9.dp)
+                                                    .clip(CircleShape)
+                                                    .background(swatchColor)
+                                                    .border(0.6.dp, Color(0x330F172A), CircleShape),
+                                            )
+                                        }
+                                        Text(
+                                            item.colors.joinToString(" / ").ifBlank { "查看物品照片" },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -438,61 +545,60 @@ fun HomeScreen(
     }
 }
 
+private fun homeColorSwatch(name: String?): Color? = when (name) {
+    "黑色" -> Color(0xFF1E293B)
+    "白色" -> Color(0xFFF8FAFC)
+    "灰色" -> Color(0xFF94A3B8)
+    "銀色" -> Color(0xFFCBD5E1)
+    "金色" -> Color(0xFFD4AF37)
+    "紅色" -> Color(0xFFDC2626)
+    "藍色" -> Color(0xFF2563EB)
+    "綠色" -> Color(0xFF16A34A)
+    "黃色" -> Color(0xFFEAB308)
+    "橘色" -> Color(0xFFEA580C)
+    "紫色" -> Color(0xFF9333EA)
+    "粉紅色" -> Color(0xFFEC4899)
+    "棕色" -> Color(0xFF78350F)
+    "米色" -> Color(0xFFD6C4A2)
+    else -> null
+}
+
 @Composable
-private fun HeroModeCard(
+private fun BentoActionCard(
     title: String,
     subtitle: String,
-    badgeText: String?,
     containerColor: Color,
     contentColor: Color,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
-    enabled: Boolean,
     animProgress: Float,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     ElevatedCard(
-        onClick = { if (enabled) onClick() },
+        onClick = onClick,
         colors = CardDefaults.elevatedCardColors(
-            containerColor = if (enabled) containerColor else containerColor.copy(alpha = 0.45f),
+            containerColor = containerColor,
             contentColor = contentColor,
         ),
-        shape = RoundedCornerShape(22.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .graphicsLayer {
-                alpha = animProgress
-                translationY = (1f - animProgress) * 48f
-            },
+        shape = RoundedCornerShape(20.dp),
+        modifier = modifier.graphicsLayer {
+            alpha = animProgress
+            translationY = (1f - animProgress) * 32f
+        },
     ) {
-        Row(
-            modifier = Modifier.padding(20.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Box(
                 modifier = Modifier
-                    .size(56.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color.White.copy(alpha = 0.16f)),
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.18f)),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(icon, contentDescription = null, modifier = Modifier.size(30.dp), tint = contentColor)
+                Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp), tint = contentColor)
             }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(title, style = MaterialTheme.typography.headlineSmall, color = contentColor)
-                    if (badgeText != null) {
-                        Surface(color = Color(0xFFF59E0B), shape = RoundedCornerShape(10.dp)) {
-                            Text(
-                                badgeText,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFF451A03),
-                            )
-                        }
-                    }
-                }
-                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = contentColor.copy(alpha = 0.88f))
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = contentColor, maxLines = 1)
+                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = contentColor.copy(alpha = 0.86f), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
     }

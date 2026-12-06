@@ -5,14 +5,19 @@ import android.os.Build
 import coil.ImageLoader
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import kotlinx.serialization.json.Json
+import okhttp3.Cache
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import java.io.File
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import tw.lostfound.shiguang.core.network.ApiService
@@ -57,6 +62,7 @@ object NetworkModule {
     @Singleton
     @Named("base")
     fun provideBasePinnedOkHttp(
+        @ApplicationContext context: Context,
         selector: EndpointSelector,
         trustManager: PinnedTrustManager,
         hostnameVerifier: PinnedHostnameVerifier,
@@ -65,6 +71,8 @@ object NetworkModule {
         return OkHttpClient.Builder()
             .sslSocketFactory(ssl.socketFactory, trustManager)
             .hostnameVerifier(hostnameVerifier)
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .cache(Cache(File(context.cacheDir, "http_cache"), 25L * 1024 * 1024))
             .addInterceptor(FailoverInterceptor(selector))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
@@ -107,6 +115,18 @@ object NetworkModule {
     ): ImageLoader {
         return ImageLoader.Builder(context)
             .okHttpClient(okHttp)
+            .memoryCache {
+                MemoryCache.Builder(context)
+                    .maxSizePercent(0.25)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(context.cacheDir, "image_cache"))
+                    .maxSizeBytes(120L * 1024 * 1024)
+                    .build()
+            }
+            .respectCacheHeaders(true)
             .components {
                 if (Build.VERSION.SDK_INT >= 28) {
                     add(ImageDecoderDecoder.Factory())
@@ -114,7 +134,7 @@ object NetworkModule {
                     add(GifDecoder.Factory())
                 }
             }
-            .crossfade(true)
+            .crossfade(160)
             .build()
     }
 }

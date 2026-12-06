@@ -2,6 +2,7 @@ package tw.lostfound.shiguang.core.network
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -9,6 +10,7 @@ import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSession
 import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 @Serializable
@@ -43,22 +45,41 @@ fun certSha256Hex(cert: X509Certificate): String {
 class PinnedTrustManager(
     private val expectedShaProvider: () -> String,
 ) : X509TrustManager {
+    private val systemTrustManager: X509TrustManager? = runCatching {
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        tmf.init(null as KeyStore?)
+        tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+    }.getOrNull()
+
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
 
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
         val leaf = chain?.firstOrNull()
             ?: throw CertificateException("伺服器未提供憑證")
         val expected = expectedShaProvider().lowercase().replace(":", "").trim()
+        val actual = certSha256Hex(leaf)
+        if (expected.length == 64 && MessageDigest.isEqual(actual.toByteArray(), expected.toByteArray())) {
+            return
+        }
+        // Allow public CA certificates (e.g. Cloudflare Tunnel) when system CA chain validates cleanly;
+        // PinnedHostnameVerifier still restricts connections strictly to the configured LAN/WAN hosts.
+        val sys = systemTrustManager
+        if (sys != null) {
+            try {
+                sys.checkServerTrusted(chain, authType)
+                return
+            } catch (_: CertificateException) {
+                // Fall through to report pin mismatch for self-signed/untrusted certs
+            }
+        }
         if (expected.length != 64) {
             throw CertificateException("尚未設定伺服器憑證指紋，請先掃描配對 QR Code")
         }
-        val actual = certSha256Hex(leaf)
-        if (!MessageDigest.isEqual(actual.toByteArray(), expected.toByteArray())) {
-            throw CertificateException("伺服器憑證指紋不符（預期 $expected，實際 $actual）")
-        }
+        throw CertificateException("伺服器憑證指紋不符（預期 $expected，實際 $actual）")
     }
 
-    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    override fun getAcceptedIssuers(): Array<X509Certificate> =
+        systemTrustManager?.acceptedIssuers ?: emptyArray()
 }
 
 class PinnedHostnameVerifier(

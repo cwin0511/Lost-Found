@@ -58,7 +58,11 @@ def get_item_file(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="檔案尚未產生")
 
     media_type = "image/png" if name.startswith("photo_") else MEDIA_TYPES[name]
-    return FileResponse(path=target, media_type=media_type)
+    return FileResponse(
+        path=target,
+        media_type=media_type,
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 @router.get("/{item_id}/preview")

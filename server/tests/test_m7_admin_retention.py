@@ -10,11 +10,12 @@ from tests.conftest import login_token
 
 
 def test_web_admin_console_lan_only_claim_csv_and_download(client: TestClient):
-    # 1. External IP blocked on /admin and /download (403)
+    # 1. External IP blocked on /admin and /pair (403), while /download stays accessible for WAN APK install
     ext_app = create_app()
     with TestClient(ext_app, client=("8.8.8.8", 50000)) as ext:
         assert ext.get("/admin/login").status_code == 403
-        assert ext.get("/download").status_code == 403
+        assert ext.get("/pair").status_code == 403
+        assert ext.get("/download").status_code == 200
 
     # 2. LAN owner login to /admin/login rejected (admin only)
     r_bad = client.post("/admin/login", data={"username": "owner", "password": "OwnerPass!123"})

@@ -1,5 +1,9 @@
 package tw.lostfound.shiguang.core.network
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -17,6 +21,7 @@ const val PLACEHOLDER_BASE_URL = "https://shiguang.local:8443/"
 
 @Singleton
 class EndpointSelector @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val prefs: AppPrefs,
 ) {
     @Volatile
@@ -45,10 +50,22 @@ class EndpointSelector @Inject constructor(
         }
     }
 
+    private fun isCellularOnly(): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }.getOrDefault(false)
+
     fun preferredBaseUrls(nowMs: Long = System.currentTimeMillis()): List<HttpUrl> {
         val cfg = getConfig()
         val lan = cfg.lanUrl.toHttpUrlOrNull()
         val wan = cfg.wanUrl.toHttpUrlOrNull()
+        // On 4G/5G without Wi-Fi, skip private LAN IP immediately (0ms delay)
+        if (wan != null && isCellularOnly()) {
+            return listOf(wan)
+        }
         val preferWan = nowMs < wanStickyUntilMs && wan != null
         return buildList {
             if (preferWan) {
@@ -62,7 +79,7 @@ class EndpointSelector @Inject constructor(
     }
 
     fun markLanFailed(nowMs: Long = System.currentTimeMillis()) {
-        wanStickyUntilMs = nowMs + 5 * 60 * 1000L
+        wanStickyUntilMs = nowMs + 10 * 60 * 1000L
     }
 
     fun markLanSucceeded() {
@@ -84,13 +101,11 @@ class FailoverInterceptor(
             throw IOException("尚未配對伺服器，請先掃描管理後台的配對 QR Code")
         }
 
-        val isFileOrUpload = orig.url.encodedPath.contains("/frames/") ||
-            orig.url.encodedPath.contains("/files/") ||
-            orig.url.encodedPath.contains("/download/")
+        val isLanPrimary = targets[0] == selector.getConfig().lanUrl.toHttpUrlOrNull()
 
         val primary = rewriteUrl(orig, targets[0])
-        val lanChain = if (targets.size > 1 && !isFileOrUpload) {
-            chain.withConnectTimeout(2500, TimeUnit.MILLISECONDS)
+        val lanChain = if (targets.size > 1 && isLanPrimary) {
+            chain.withConnectTimeout(1200, TimeUnit.MILLISECONDS)
         } else {
             chain
         }

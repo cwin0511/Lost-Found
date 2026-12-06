@@ -35,6 +35,21 @@ def _collect_item_inputs(item_id: str) -> tuple[bool, int, list[Path], dict[str,
                 paths.append(p)
                 if f.pose_json:
                     poses[f.filename] = f.pose_json
+        if not paths:
+            img_exts = {".jpg", ".jpeg", ".png", ".webp"}
+            slug = item_id.removeprefix("sample-")
+            for cand_dir in (
+                settings.DATA_DIR / "sample_photos" / slug,
+                settings.DATA_DIR / "sample_photos" / item_id,
+            ):
+                if cand_dir.is_dir():
+                    paths = sorted(p for p in cand_dir.iterdir() if p.is_file() and p.suffix.lower() in img_exts)[:4]
+                    if paths:
+                        break
+            if not paths:
+                item_dir = settings.items_dir / item_id
+                if item_dir.is_dir():
+                    paths = sorted(item_dir.glob("photo_00*.png"))[:4]
         return item.is_sensitive, item.retake_count, paths, poses
 
 
@@ -101,7 +116,14 @@ def main() -> None:
 
     with httpx.Client(base_url=base_url, headers=headers, verify=False, timeout=30.0) as client:
         while True:
-            did_work = process_one_job(client, args.worker_id)
+            try:
+                did_work = process_one_job(client, args.worker_id)
+            except httpx.RequestError as exc:
+                if args.once:
+                    raise
+                print(f"[worker] waiting for server ({exc}); retrying in {args.poll_sec}s...")
+                time.sleep(args.poll_sec)
+                continue
             if args.once:
                 break
             if not did_work:

@@ -4,6 +4,7 @@ import okhttp3.MultipartBody
 import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import retrofit2.http.Body
+import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.Multipart
 import retrofit2.http.POST
@@ -77,6 +78,9 @@ interface ApiService {
     @POST("api/items/{id}/publish-photo")
     suspend fun publishPhotoMode(@Path("id") itemId: String): SubmitItemResponse
 
+    @DELETE("api/items/{id}")
+    suspend fun deleteItem(@Path("id") itemId: String): DeleteItemResponse
+
     @POST("api/search")
     suspend fun search(@Body body: SearchRequestDto): SearchResponseDto
 
@@ -98,11 +102,20 @@ interface ApiService {
     @POST("api/search/{sid}/back")
     suspend fun backNarrowing(@Path("sid") sessionId: String): SearchResponseDto
 
+    @POST("api/search/{sid}/ai-assist")
+    suspend fun aiAssistSearch(@Path("sid") sessionId: String): AiAssistResponseDto
+
     @POST("api/claims")
     suspend fun submitClaim(@Body body: ClaimCreateDto): ClaimDto
 
     @GET("api/claims")
     suspend fun listClaims(): ClaimListResponse
+
+    @POST("api/claims/{id}/review")
+    suspend fun reviewClaim(
+        @Path("id") claimId: Int,
+        @Body body: ClaimReviewRequestDto,
+    ): ClaimDto
 
     @POST("api/lost-reports")
     suspend fun createLostReport(@Body body: LostReportCreateJson): LostReportDto

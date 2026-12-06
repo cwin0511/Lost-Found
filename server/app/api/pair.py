@@ -31,6 +31,12 @@ def _require_admin_pair(
         cookie_admin = _get_admin_user_from_cookie(request, db)
         if cookie_admin is not None:
             return cookie_admin
+        accept = (request.headers.get("accept") or "").lower()
+        if "text/html" in accept:
+            raise HTTPException(
+                status_code=status.HTTP_303_SEE_OTHER,
+                headers={"Location": "/admin/login?next=/pair"},
+            )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="需要管理員登入")
     payload = decode_access_token(raw)
     user = db.get(User, int(payload["sub"]))
@@ -60,12 +66,22 @@ def pair_page(
         "lan": lan_url,
         "sha256": _cert_sha256_hex(),
     }
-    if settings.WAN_HOST.strip():
-        payload["wan"] = f"https://{settings.WAN_HOST.strip()}:{settings.PORT}"
+    raw_wan = settings.WAN_HOST.strip()
+    if raw_wan:
+        payload["wan"] = (
+            raw_wan.rstrip("/")
+            if raw_wan.startswith(("https://", "http://"))
+            else f"https://{raw_wan}:{settings.PORT}"
+        )
 
-    dl_url = get_apk_download_url(request)
+    dl_url = f"{payload['wan']}/download" if payload.get("wan") else get_apk_download_url(request)
     dl_qr_b64 = make_qr_base64(dl_url)
     pair_qr_b64 = make_qr_base64(json.dumps(payload, ensure_ascii=False))
+    subtitle = (
+        "支援內網 Wi-Fi 與外網 4G/5G，請依序掃描以下兩組 QR Code 完成安裝與配對："
+        if payload.get("wan")
+        else "請先讓手機連上同一區網 Wi-Fi，再依序完成以下兩步驟："
+    )
 
     html = f"""<!doctype html>
 <html lang="zh-Hant">
@@ -78,27 +94,28 @@ def pair_page(
     .card {{ background:#fff; border-radius:16px; padding:24px; width:400px; box-shadow:0 4px 18px rgba(15,23,42,.08); }}
     .btn {{ display:inline-block; margin-top:10px; padding:8px 14px; background:#0f766e; color:#fff; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600; }}
     .warn {{ font-size:13px; color:#b45309; background:#fef3c7; padding:8px 10px; border-radius:8px; }}
+    .hint {{ font-size:12.5px; color:#475569; margin:10px 0 0; }}
   </style>
 </head>
 <body>
   <h1 style="color:#0f766e;margin-bottom:6px;">拾光 Lost&amp;Found 手機安裝與配對中心</h1>
-  <p style="color:#475569;margin-top:0;">請先讓手機連上同一區網 Wi-Fi，再依序完成以下兩步驟：</p>
+  <p style="color:#475569;margin-top:0;">{subtitle}</p>
   <div class="grid">
     <div class="card">
       <h2 style="margin-top:0;color:#0f766e;">步驟 1：下載安裝 APK</h2>
-      <p style="font-size:14px;">用手機<strong>系統相機／掃一掃</strong>掃描下載 App</p>
+      <p style="font-size:14px;">用手機<strong>系統相機／掃一掃</strong>掃描下載 App（支援外網下載）</p>
       <img src="data:image/png;base64,{dl_qr_b64}" alt="APK Download QR" style="max-width:240px;" />
-      <p style="font-size:13px;word-break:break-all;"><a href="{dl_url}" target="_blank">{dl_url}</a></p>
+      <p class="hint">已隱藏伺服器位址，請直接掃碼下載安裝</p>
       <a class="btn" href="data:image/png;base64,{dl_qr_b64}" download="shiguang-apk-qr.png">儲存下載 QR 圖片</a>
     </div>
     <div class="card">
       <h2 style="margin-top:0;color:#0f766e;">步驟 2：App 內安全配對</h2>
       <p class="warn">此條碼含加密憑證指紋，請在安裝完成後打開「拾光 App」內建掃碼器掃描，勿用系統相機。</p>
       <img src="data:image/png;base64,{pair_qr_b64}" alt="Pair QR" style="max-width:240px;" />
-      <div style="margin-top:8px;">
+      <p class="hint">已封裝內外網與憑證資訊（不公開明文網址）</p>
+      <div style="margin-top:4px;">
         <a class="btn" href="data:image/png;base64,{pair_qr_b64}" download="shiguang-pair-qr.png">儲存配對 QR 圖片</a>
       </div>
-      <pre style="text-align:left;font-size:12px;background:#f4f4f5;padding:10px;border-radius:8px;overflow:auto;margin-top:12px;">{json.dumps(payload, ensure_ascii=False, indent=2)}</pre>
     </div>
   </div>
 </body>

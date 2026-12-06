@@ -15,11 +15,19 @@ ATTR_DEFS: list[tuple[str, str]] = [
     ("primary_color", "主要外觀顏色最接近哪一種？"),
     ("secondary_color", "是否有明顯的第二配色？"),
     ("material", "外觀主要材質是什麼？"),
+    ("feature_tag", "外觀或品牌最接近哪個特徵？"),
     ("size_bucket", "物品大約的尺寸大小？"),
     ("has_logo", "外觀是否有顯著品牌標誌或印字？"),
     ("has_charm", "物品上是否附掛吊飾、掛繩或鑰匙圈？"),
     ("location_area", "較可能在哪個區域拾獲？"),
 ]
+
+_GENERIC_TAGS = {
+    "分類待確認",
+    "具體類型待確認",
+    "其他",
+    "日常用品",
+}
 
 
 def load_location_names(db: Session) -> dict[int, str]:
@@ -45,6 +53,15 @@ def item_attr_value(item: Item, attr: str, loc_names: dict[int, str]) -> str | N
         return item.colors[1] if item.colors and len(item.colors) > 1 else "無明顯配色"
     if attr == "material":
         return item.material
+    if attr == "feature_tag":
+        if not item.is_sensitive and item.brand_text:
+            return item.brand_text
+        skip = {item.category, item.subcategory, item.material, *(item.colors or []), *_GENERIC_TAGS}
+        for tg in item.tags or []:
+            t = (tg or "").strip()
+            if 2 <= len(t) <= 10 and t not in skip:
+                return t
+        return None
     if attr == "size_bucket":
         if not item.dims_cm:
             return None
@@ -73,8 +90,9 @@ def select_next_question(
     candidates: list[tuple[Item, float]],
     asked_attrs: list[str],
     loc_names: dict[int, str],
-    stop_count: int = 5,
+    stop_count: int = 1,
     known_attrs: set[str] | None = None,
+    query_text: str | None = None,
 ) -> dict[str, Any] | None:
     """依候選集加權分數挑選資訊熵最大且尚未由查詢確認的屬性。"""
     if len(candidates) <= stop_count:
@@ -126,9 +144,14 @@ def select_next_question(
     if best_attr is None or best_entropy < 0.12:
         return None
 
+    topic = (query_text or "").strip()[:12]
+    prompt_text = best_prompt
+    if topic and best_attr in {"primary_color", "subcategory", "material", "feature_tag", "location_area"}:
+        prompt_text = f"您找的「{topic}」，{best_prompt}"
+
     return {
         "attribute": best_attr,
-        "question": best_prompt,
+        "question": prompt_text,
         "options": [*best_options, SKIP_LABEL],
         "remaining_count": len(candidates),
     }
@@ -150,14 +173,18 @@ def apply_answer_reweight(
         item = items_by_id.get(iid)
         if item is None:
             continue
-        val = item_attr_value(item, attr, loc_names)
-        if val == answer:
-            mult = 1.45
-        elif val is None:
-            mult = 0.85
+        if attr == "feature_tag":
+            matches = (not item.is_sensitive and item.brand_text == answer) or (answer in (item.tags or []))
+            mult = 1.35 if matches else 0.25
         else:
-            mult = 0.20
-        updated[iid] = round(old_score * mult, 6)
+            val = item_attr_value(item, attr, loc_names)
+            if val == answer:
+                mult = 1.35
+            elif val is None:
+                mult = 0.85
+            else:
+                mult = 0.20
+        updated[iid] = min(0.99, round(old_score * mult, 6))
     return updated
 
 
@@ -166,7 +193,7 @@ def partition_candidates(
     items_by_id: dict[str, Item],
     primary_ratio_cutoff: float = 0.42,
 ) -> tuple[list[tuple[Item, float]], list[tuple[Item, float]]]:
-    """依目前權重排序並切分『主要符合』與『其他可能』清單。"""
+    """依目前權重排序並切分『主要符合』與『其他可能』清單，保留與查詢對齊的真實相似度。"""
     ranked_ids = sorted(
         [iid for iid in scores.keys() if iid in items_by_id],
         key=lambda iid: scores[iid],
@@ -179,9 +206,9 @@ def partition_candidates(
     other: list[tuple[Item, float]] = []
     for iid in ranked_ids:
         sc = scores[iid]
-        rel = min(0.99, round(sc / top_s, 4))
+        display_sim = min(0.99, max(0.01, round(sc, 4)))
         if sc >= top_s * primary_ratio_cutoff and len(primary) < 30:
-            primary.append((items_by_id[iid], rel))
+            primary.append((items_by_id[iid], display_sim))
         else:
-            other.append((items_by_id[iid], rel))
+            other.append((items_by_id[iid], display_sim))
     return primary, other

@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import tw.lostfound.shiguang.core.prefs.AppPrefs
 import tw.lostfound.shiguang.service.PushNotifyService
+import tw.lostfound.shiguang.ui.claim.ClaimReviewScreen
 import tw.lostfound.shiguang.ui.claim.ClaimScreen
 import tw.lostfound.shiguang.ui.claim.LostReportScreen
 import tw.lostfound.shiguang.ui.claim.NotificationsScreen
@@ -61,7 +62,7 @@ class MainActivity : ComponentActivity() {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        val initialCfg = runBlocking { prefs.serverConfig.first() }
+        val initialCfg = runBlocking { prefs.getServerConfigOnce() }
         val initialSession = runBlocking { prefs.sessionState.first() }
         if (initialCfg.isPaired && initialSession.isLoggedIn) {
             PushNotifyService.start(this)
@@ -118,6 +119,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenSettings = { nav.navigate("settings") },
                                 onOpenItemDetail = { id -> nav.navigate("detail/$id") },
                                 onOpenRetakeItem = { id -> nav.navigate("processing/$id") },
+                                onOpenClaimReview = { nav.navigate("claim_review") },
                             )
                         }
                         composable(
@@ -167,6 +169,7 @@ class MainActivity : ComponentActivity() {
                             SearchScreen(
                                 onBack = { nav.popBackStack() },
                                 onOpenItem = { id -> nav.navigate("detail/$id") },
+                                onOpenLostReport = { nav.navigate("lost_report") },
                             )
                         }
                         composable(
@@ -186,6 +189,12 @@ class MainActivity : ComponentActivity() {
                         ) { backStack ->
                             val iid = backStack.arguments?.getString("itemId").orEmpty()
                             ClaimScreen(itemId = iid, onBack = { nav.popBackStack() })
+                        }
+                        composable("claim_review") {
+                            ClaimReviewScreen(
+                                onBack = { nav.popBackStack() },
+                                onOpenItem = { id -> nav.navigate("detail/$id") },
+                            )
                         }
                         composable("lost_report") {
                             LostReportScreen(

@@ -7,20 +7,24 @@
   <script src="/static/vendor/htmx.min.js"></script>
   <script type="module" src="/static/vendor/model-viewer.min.js"></script>
   <style>
-    :root { --teal:#0f766e; --teal-lt:#ccfbf1; --amber:#f59e0b; --bg:#f8fafc; --ink:#0f172a; --muted:#64748b; }
+    :root { --teal:#0f766e; --teal-dk:#115e59; --teal-lt:#ccfbf1; --amber:#d97706; --bg:#f8fafc; --ink:#0f172a; --muted:#64748b; --border:#e2e8f0; }
     * { box-sizing:border-box; }
-    body { margin:0; font-family: "Microsoft JhengHei", system-ui, sans-serif; background:var(--bg); color:var(--ink); }
-    header { background:var(--teal); color:#fff; padding:14px 24px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
-    header a { color:#fff; text-decoration:none; margin-right:14px; font-weight:600; font-size:14px; }
-    header a:hover { text-decoration:underline; }
+    body { margin:0; font-family: "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+    header { background:var(--teal); color:#fff; padding:12px 24px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
+    header a { color:rgba(255,255,255,.88); text-decoration:none; margin-right:6px; padding:6px 10px; border-radius:8px; font-weight:600; font-size:13.5px; transition:background .15s; }
+    header a:hover { background:rgba(255,255,255,.15); color:#fff; text-decoration:none; }
+    header a.active { background:rgba(255,255,255,.22); color:#fff; }
     main { max-width:1180px; margin:24px auto; padding:0 18px; }
     .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:14px; margin-bottom:22px; }
-    .card { background:#fff; border-radius:12px; padding:16px; box-shadow:0 1px 6px rgba(15,23,42,.07); }
-    .kpi { font-size:28px; font-weight:700; color:var(--teal); }
-    table { width:100%; border-collapse:collapse; background:#fff; border-radius:12px; overflow:hidden; box-shadow:0 1px 6px rgba(15,23,42,.06); }
-    th, td { padding:10px 12px; border-bottom:1px solid #e2e8f0; text-align:left; font-size:14px; }
+    .card { background:#fff; border:1px solid var(--border); border-radius:14px; padding:16px; box-shadow:0 1px 4px rgba(15,23,42,.05); transition:transform .16s ease, box-shadow .16s ease; }
+    .card:hover { transform:translateY(-2px); box-shadow:0 6px 16px rgba(15,23,42,.07); }
+    .kpi { font-size:26px; font-weight:700; color:var(--teal); font-variant-numeric:tabular-nums; }
+    table { width:100%; border-collapse:collapse; background:#fff; border-radius:12px; overflow:hidden; border:1px solid var(--border); box-shadow:0 1px 4px rgba(15,23,42,.04); }
+    th, td { padding:10px 12px; border-bottom:1px solid var(--border); text-align:left; font-size:14px; }
     th { background:#f1f5f9; }
-    .btn { display:inline-block; background:var(--teal); color:#fff; border:none; border-radius:8px; padding:8px 14px; cursor:pointer; text-decoration:none; font-size:13px; font-weight:600; }
+    .btn { display:inline-block; background:var(--teal); color:#fff; border:none; border-radius:9px; padding:8px 14px; cursor:pointer; text-decoration:none; font-size:13px; font-weight:600; transition:background .15s, transform .1s; }
+    .btn:hover { background:var(--teal-dk); }
+    .btn:active { transform:scale(.97); }
     .btn-sec { background:#475569; }
     .btn-danger { background:#dc2626; }
     input, select, textarea { padding:8px 10px; border:1px solid #cbd5e1; border-radius:8px; font-family:inherit; }
@@ -32,15 +36,17 @@
     <div>
       <strong>拾光 Lost&amp;Found 後台</strong>
       {% if admin is defined and admin %}
-      <span style="margin-left:18px;">
-        <a href="/admin">儀表板</a>
-        <a href="/admin/items">物品管理</a>
-        <a href="/admin/claims">認領審核</a>
-        <a href="/admin/lost-reports">遺失登記</a>
-        <a href="/admin/locations">地點樹</a>
-        <a href="/admin/users">帳號管理</a>
+      {% set p = request.url.path if request is defined else '' %}
+      <span style="margin-left:14px;">
+        <a href="/admin" class="{{ 'active' if p == '/admin' else '' }}">儀表板</a>
+        <a href="/admin/items" class="{{ 'active' if p.startswith('/admin/items') else '' }}">物品管理</a>
+        <a href="/admin/claims" class="{{ 'active' if p.startswith('/admin/claims') else '' }}">認領審核</a>
+        <a href="/admin/lost-reports" class="{{ 'active' if p.startswith('/admin/lost-reports') else '' }}">遺失登記</a>
+        <a href="/admin/locations" class="{{ 'active' if p.startswith('/admin/locations') else '' }}">地點樹</a>
+        <a href="/admin/users" class="{{ 'active' if p.startswith('/admin/users') else '' }}">帳號管理</a>
+        <a href="/admin/ai" class="{{ 'active' if p.startswith('/admin/ai') else '' }}">AI 模型設定</a>
         <a href="/pair" target="_blank">配對 QR</a>
-        <a href="/admin/apk">APK 發佈</a>
+        <a href="/admin/apk" class="{{ 'active' if p.startswith('/admin/apk') else '' }}">APK 發佈</a>
         <a href="/admin/export/items.csv">匯出 CSV</a>
       </span>
       {% endif %}

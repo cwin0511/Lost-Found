@@ -10,7 +10,7 @@ from PIL import Image, ImageOps
 
 from app.search.embeddings import get_embedder
 from app.worker.features import _crop_foreground_on_neutral, extract_item_features
-from app.worker.segment import blur_sensitive_image, segment_image
+from app.worker.segment import blur_sensitive_image, decontaminate_foreground_edges, segment_image
 
 
 @dataclass
@@ -62,8 +62,9 @@ def _save_cutout(
     y1 = min(rgb.shape[0], int(ys.max()) + pad + 1)
     x0 = max(0, int(xs.min()) - pad)
     x1 = min(rgb.shape[1], int(xs.max()) + pad + 1)
+    clean_rgb = decontaminate_foreground_edges(rgb, mask)
     alpha = cv2.GaussianBlur(mask, (0, 0), sigmaX=0.8)
-    rgba = np.dstack((rgb, alpha))[y0:y1, x0:x1]
+    rgba = np.dstack((clean_rgb, alpha))[y0:y1, x0:x1]
     cutout = Image.fromarray(rgba, mode="RGBA")
     cutout.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
 
@@ -97,6 +98,13 @@ def process_photo_item(
         masks=masks,
         is_sensitive_hint=is_sensitive_hint,
     )
+    rot_cw = int(features.get("upright_rotation_cw") or 0)
+    rot_code = {
+        90: cv2.ROTATE_90_CLOCKWISE,
+        180: cv2.ROTATE_180,
+        270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+    }.get(rot_cw)
+
     is_sensitive = bool(features.get("is_sensitive"))
     crops: list[Image.Image] = []
     photo_files: list[str] = []
@@ -104,6 +112,9 @@ def process_photo_item(
     hero_mask: np.ndarray | None = None
 
     for index, (path, rgb, mask) in enumerate(segmented):
+        if rot_code is not None:
+            rgb = cv2.rotate(rgb, rot_code)
+            mask = cv2.rotate(mask, rot_code)
         if is_sensitive:
             rgb = blur_sensitive_image(rgb, mask)
         photo_name = f"photo_{index:03d}.png"
@@ -152,6 +163,14 @@ def process_photo_item(
                 "photo_files": photo_files,
                 "photo_count": len(photo_files),
                 "photo_processing_ms": round(elapsed_ms, 2),
+                "analyzer_source": features.get("_analyzer_source") or "unknown",
+                "analyzer_error": features.get("_analyzer_error"),
+                "seg_quality": features.get("_seg_quality") or "ok",
+                "vlm_confidence": features.get("confidence"),
+                "visual_evidence": features.get("visual_evidence") or [],
+                "cross_verified": bool(features.get("_cross_verified", False)),
+                "needs_review": bool(features.get("_needs_review", False)),
+                "physical_priors": features.get("_physical_priors"),
             },
         }
     )

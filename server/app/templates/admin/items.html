@@ -2,12 +2,16 @@
 {% block content %}
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
   <h2 style="margin:0;">物品列表</h2>
-  <div style="display:flex;gap:8px;">
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
     <a class="btn btn-sec" href="/admin/items">全部</a>
     <a class="btn btn-sec" href="/admin/items?status_filter=available">待認領</a>
     <a class="btn btn-sec" href="/admin/items?status_filter=needs_retake">需補拍</a>
     <a class="btn btn-sec" href="/admin/items?status_filter=claim_pending">審核中</a>
     <a class="btn btn-sec" href="/admin/items?status_filter=returned">已領回</a>
+    <form method="post" action="/admin/items/seed-samples" style="margin:0;">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+      <button type="submit" class="btn" style="background:var(--amber);">＋ 載入示範樣本</button>
+    </form>
   </div>
 </div>
 <table>
@@ -15,13 +19,27 @@
   <tbody>
   {% for it in items %}
     <tr>
-      <td><img src="/admin/items/{{ it.id }}/file/thumb.jpg" onerror="this.style.display='none'" style="width:54px;height:54px;object-fit:cover;border-radius:8px;" /></td>
+      <td><img src="/admin/items/{{ it.id }}/file/thumb.jpg" onerror="this.style.display='none'" style="width:54px;height:54px;object-fit:contain;background:#f4f6f8;padding:3px;border-radius:8px;border:1px solid #e2e8f0;" /></td>
       <td><strong>{{ it.subcategory or it.category or '未分析' }}</strong><br><small style="color:var(--muted);">{{ it.id[:8] }}</small></td>
       <td><span class="badge">{{ it.status }}</span>{% if it.is_sensitive %} <span class="badge" style="background:#fee2e2;color:#991b1b;">敏感模糊</span>{% endif %}</td>
-      <td>{{ (it.colors or [])|join('、') }} / {{ it.material or '' }}</td>
+      <td>
+        {% set swatch_map = {'黑色':'#1e293b','白色':'#f8fafc','灰色':'#94a3b8','銀色':'#cbd5e1','金色':'#d4af37','紅色':'#dc2626','藍色':'#2563eb','綠色':'#16a34a','黃色':'#eab308','橘色':'#ea580c','紫色':'#9333ea','粉紅色':'#ec4899','棕色':'#78350f','米色':'#d6c4a2'} %}
+        {% for c in (it.colors or []) %}
+          <span style="display:inline-flex;align-items:center;gap:4px;margin-right:6px;">
+            <span style="width:9px;height:9px;border-radius:50%;background:{{ swatch_map.get(c, '#94a3b8') }};border:1px solid rgba(15,23,42,.2);display:inline-block;"></span>{{ c }}
+          </span>
+        {% endfor %}
+        {% if it.material %}<span style="color:var(--muted);">/ {{ it.material }}</span>{% endif %}
+      </td>
       <td>{{ locs.get(it.location_id, '-') }} / {{ it.storage_slot or '-' }}</td>
       <td>{{ it.quality_score or '-' }} ({{ it.render_mode or '-' }})</td>
-      <td><a class="btn" href="/admin/items/{{ it.id }}">檢視 3D 與詳情</a></td>
+      <td style="display:flex;gap:6px;align-items:center;">
+        <a class="btn" href="/admin/items/{{ it.id }}">檢視詳情</a>
+        <form method="post" action="/admin/items/{{ it.id }}/delete" style="margin:0;" onsubmit="return confirm('確定要永久移除此物品與所有照片？此動作無法復原。');">
+          <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+          <button type="submit" class="btn btn-danger">移除</button>
+        </form>
+      </td>
     </tr>
   {% endfor %}
   </tbody>

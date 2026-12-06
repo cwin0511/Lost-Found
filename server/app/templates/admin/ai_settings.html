@@ -1,0 +1,168 @@
+{% extends "admin/base.html" %}
+{% block title %}AI 模型設定 — 拾光 Lost&amp;Found{% endblock %}
+{% block content %}
+<h2 style="margin-top:0;">AI 模型設定與智慧搜尋控制台</h2>
+
+{% if flash %}
+<div class="card" style="background:#f0fdf4;border-color:#86efac;color:#166534;margin-bottom:16px;font-weight:600;">
+  {{ flash }}
+</div>
+{% endif %}
+
+<div class="cards">
+  <div class="card">
+    <div style="font-size:12.5px;color:var(--muted);font-weight:600;">目前路由策略</div>
+    <div class="kpi" style="font-size:19px;margin-top:6px;">{{ mode_labels.get(cfg.ai_provider_mode, cfg.ai_provider_mode) }}</div>
+  </div>
+  <div class="card">
+    <div style="font-size:12.5px;color:var(--muted);font-weight:600;">本機 Ollama 狀態</div>
+    <div class="kpi" style="font-size:19px;margin-top:6px;color:{{ '#16a34a' if ollama_info.online else '#dc2626' }};">
+      {{ '● 在線' if ollama_info.online else '○ 離線 / 未啟動' }}
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px;">{{ cfg.ollama_base_url }}</div>
+  </div>
+  <div class="card">
+    <div style="font-size:12.5px;color:var(--muted);font-weight:600;">已偵測 Ollama 模型</div>
+    <div class="kpi" style="font-size:19px;margin-top:6px;">{{ ollama_info.models|length }} 個</div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px;">
+      {% if ollama_info.loaded %}已載入：{{ ollama_info.loaded[0].name }}{% else %}待推論時熱載入{% endif %}
+    </div>
+  </div>
+  <div class="card">
+    <div style="font-size:12.5px;color:var(--muted);font-weight:600;">Gemini API 金鑰</div>
+    <div class="kpi" style="font-size:19px;margin-top:6px;">{{ '已設定' if gemini_masked else '未設定' }}</div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px;">{{ gemini_masked or '僅使用本機與 CLIP' }} · {{ cfg.gemini_model }}</div>
+  </div>
+</div>
+
+<form method="post" action="/admin/ai/save" style="display:flex;flex-direction:column;gap:18px;">
+  <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+
+  <div class="card">
+    <h3 style="margin:0 0 12px 0;">1. AI 引擎路由策略（儲存後免重啟即時生效）</h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+      {% for key, label in mode_labels.items() %}
+      <label style="border:1.5px solid {{ '#0f766e' if cfg.ai_provider_mode == key else '#e2e8f0' }};background:{{ '#f0fdfa' if cfg.ai_provider_mode == key else '#fff' }};border-radius:12px;padding:12px;cursor:pointer;display:flex;gap:8px;align-items:flex-start;">
+        <input type="radio" name="ai_provider_mode" value="{{ key }}" {{ 'checked' if cfg.ai_provider_mode == key else '' }} style="margin-top:3px;" />
+        <div>
+          <div style="font-weight:700;font-size:13.5px;">{{ label }}</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">{{ mode_descs[key] }}</div>
+        </div>
+      </label>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;">
+    <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h3 style="margin:0;">2. 本機 Ollama 模型設定</h3>
+        <button type="button" class="btn btn-sec"
+                hx-post="/admin/ai/ollama-models"
+                hx-include="closest .card"
+                hx-vals='{"csrf_token":"{{ csrf }}"}'
+                hx-target="#ollamaScanResult">
+          🔄 重新掃描本機模型
+        </button>
+      </div>
+      <div>
+        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:4px;">Ollama Base URL</label>
+        <input type="text" name="ollama_base_url" value="{{ cfg.ollama_base_url }}" style="width:100%;" />
+      </div>
+      <div id="ollamaScanResult" style="font-size:12.5px;color:var(--muted);">
+        {% if ollama_info.models %}
+          已偵測：{% for m in ollama_info.models %}<span class="badge" style="margin-right:4px;">{{ m.name }}{% if m.has_vision %} [Vision]{% endif %}</span>{% endfor %}
+        {% else %}
+          未偵測到執行中的 Ollama 服務（仍可手動填入模型名稱）。
+        {% endif %}
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div>
+          <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:4px;">視覺建檔模型 (Vision)</label>
+          <input type="text" name="ollama_vision_model" list="ollamaModelList" value="{{ cfg.ollama_vision_model }}" style="width:100%;" />
+        </div>
+        <div>
+          <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:4px;">搜尋詞聯想模型 (Text)</label>
+          <input type="text" name="ollama_text_model" list="ollamaModelList" value="{{ cfg.ollama_text_model }}" style="width:100%;" />
+        </div>
+      </div>
+      <datalist id="ollamaModelList">
+        {% for m in ollama_info.models %}
+        <option value="{{ m.name }}"></option>
+        {% endfor %}
+        <option value="gemma4:26b"></option>
+        <option value="gemma4:e4b"></option>
+      </datalist>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div>
+          <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:4px;">Keep Alive</label>
+          <input type="text" name="ollama_keep_alive" value="{{ cfg.ollama_keep_alive }}" style="width:100%;" />
+        </div>
+        <div>
+          <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:4px;">逾時秒數 (5–120s)</label>
+          <input type="number" name="ollama_timeout_sec" min="5" max="120" value="{{ cfg.ollama_timeout_sec }}" style="width:100%;" />
+        </div>
+      </div>
+      <div>
+        <button type="button" class="btn"
+                hx-post="/admin/ai/test"
+                hx-vals='{"csrf_token":"{{ csrf }}","provider":"ollama"}'
+                hx-target="#ollamaTestOut">
+          ⚡ 測試 Ollama 推論
+        </button>
+        <div id="ollamaTestOut" style="margin-top:8px;font-size:12.5px;"></div>
+      </div>
+    </div>
+
+    <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+      <h3 style="margin:0;">3. Google Gemini API 金鑰設定</h3>
+      <div>
+        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:4px;">
+          Gemini API Key（{{ '目前已設定 ' + gemini_masked + '，留空代表不變更' if gemini_masked else '尚未設定' }}）
+        </label>
+        <input type="password" name="gemini_api_key" placeholder="{{ '留空保留原金鑰，或貼上新 AIza... 金鑰' if gemini_masked else '貼上 AIza... Gemini API Key' }}" style="width:100%;" autocomplete="new-password" />
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--danger);cursor:pointer;">
+        <input type="checkbox" name="clear_gemini_key" value="1" />
+        清除目前儲存的 Gemini API Key
+      </label>
+      <div>
+        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:4px;">Gemini 模型</label>
+        <select name="gemini_model" style="width:100%;">
+          {% for gm in ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'] %}
+          <option value="{{ gm }}" {{ 'selected' if cfg.gemini_model == gm else '' }}>{{ gm }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <button type="button" class="btn"
+                hx-post="/admin/ai/test"
+                hx-vals='{"csrf_token":"{{ csrf }}","provider":"gemini"}'
+                hx-target="#geminiTestOut">
+          ☁️ 測試 Gemini 連線
+        </button>
+        <div id="geminiTestOut" style="margin-top:8px;font-size:12.5px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <div>
+    <button type="submit" class="btn" style="padding:10px 22px;font-size:14px;">💾 儲存 AI 設定（即時生效）</button>
+  </div>
+</form>
+
+<div class="card" style="margin-top:18px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+  <div>
+    <h3 style="margin:0 0 4px 0;">4. 一鍵重新辨識與自動轉正既有物品</h3>
+    <div style="font-size:13px;color:var(--muted);">將現有在架失物重新排入 AI Worker，更新分類名稱、視覺描述並自動轉正橫躺照片。</div>
+  </div>
+  <form method="post" action="/admin/ai/reanalyze-items" style="display:flex;gap:8px;align-items:center;margin:0;">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+    <select name="scope">
+      <option value="unclassified">僅尚未完整分類的物品</option>
+      <option value="all">全部在架物品</option>
+    </select>
+    <button type="submit" class="btn" style="background:var(--amber);">✨ 排入重新分析</button>
+  </form>
+</div>
+{% endblock %}

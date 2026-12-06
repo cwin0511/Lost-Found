@@ -100,6 +100,21 @@ def load_apk_meta() -> tuple[bool, float, dict]:
     return has_apk, apk_mb, info
 
 
+def load_mobile_packages_meta() -> dict:
+    has_apk, apk_mb, info = load_apk_meta()
+    settings = get_settings()
+    ipa_file = settings.DATA_DIR / "apk" / "lostfound-release.ipa"
+    has_ipa = ipa_file.is_file()
+    ipa_mb = round(ipa_file.stat().st_size / (1024 * 1024), 2) if has_ipa else 0.0
+    return {
+        "has_apk": has_apk,
+        "apk_mb": apk_mb,
+        "has_ipa": has_ipa,
+        "ipa_mb": ipa_mb,
+        "info": info,
+    }
+
+
 def create_apk_http_app() -> FastAPI:
     app = FastAPI(title="拾光 Lost&Found 內網 APK 引導下載", docs_url=None, redoc_url=None)
 
@@ -117,17 +132,16 @@ def create_apk_http_app() -> FastAPI:
 
     @app.get("/download", response_class=HTMLResponse)
     def http_download_page(request: Request):
-        has_apk, apk_mb, info = load_apk_meta()
+        pkg = load_mobile_packages_meta()
         dl_url = get_apk_download_url(request)
         return templates.TemplateResponse(
             request,
             "admin/download.html",
             {
-                "has_apk": has_apk,
-                "apk_mb": apk_mb,
-                "info": info,
+                **pkg,
                 "dl_url": dl_url,
                 "dl_qr_b64": make_qr_base64(dl_url),
+                "ios_ota_url": "",
             },
         )
 
@@ -141,6 +155,18 @@ def create_apk_http_app() -> FastAPI:
             apk_file,
             media_type="application/vnd.android.package-archive",
             filename="shiguang-lostfound.apk",
+        )
+
+    @app.get("/download/ipa")
+    def http_download_ipa():
+        settings = get_settings()
+        ipa_file = settings.DATA_DIR / "apk" / "lostfound-release.ipa"
+        if not ipa_file.is_file():
+            raise HTTPException(status_code=404, detail="尚未發佈 IPA 檔案")
+        return FileResponse(
+            ipa_file,
+            media_type="application/octet-stream",
+            filename="shiguang-lostfound.ipa",
         )
 
     return app

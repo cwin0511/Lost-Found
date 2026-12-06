@@ -10,6 +10,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel
 from sqlmodel import Session
 
+from app.ai_provider import expand_search_query
 from app.api.items import _serialize_item
 from app.db import get_session
 from app.models import Item, SearchSession, User, utcnow
@@ -47,11 +48,12 @@ def _serialize_ranked(
     pairs: list[tuple[Item, float]],
     is_admin: bool,
     loc_names: dict[int, str],
+    show_similarity: bool = True,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for it, sim in pairs:
         d = _serialize_item(it, is_admin)
-        d["similarity"] = round(float(sim), 4)
+        d["similarity"] = round(float(sim), 4) if show_similarity else None
         d["location_name"] = loc_names.get(it.location_id, "") if it.location_id is not None else ""
         out.append(d)
     return out
@@ -76,6 +78,20 @@ def _query_features(query_text: str | None) -> tuple[list[str], set[str]]:
     return list(dict.fromkeys(labels)), attrs
 
 
+def _answered_steps(history_json: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for h in history_json or []:
+        if "answer" in h and "attribute" in h:
+            out.append(
+                {
+                    "attribute": str(h["attribute"]),
+                    "question": str(h.get("question") or ""),
+                    "answer": str(h["answer"]),
+                }
+            )
+    return out
+
+
 def _next_question(
     candidates: list[tuple[Item, float]],
     asked_attrs: list[str],
@@ -87,8 +103,9 @@ def _next_question(
         candidates,
         asked_attrs,
         loc_names,
-        stop_count=5,
+        stop_count=1,
         known_attrs=known_attrs,
+        query_text=query_text,
     )
 
 
@@ -121,15 +138,18 @@ def _start_search_session(
     merged_features = list(dict.fromkeys([*extra_kw, *query_features]))
     next_q = _next_question(primary, [], loc_names, query_text)
     is_admin = user.role == "admin"
+    has_query = bool((query_text or "").strip() or extra_kw)
     return {
         "session_id": sess.id,
-        "items": _serialize_ranked(primary, is_admin, loc_names),
-        "other_possible": _serialize_ranked(other, is_admin, loc_names),
+        "items": _serialize_ranked(primary, is_admin, loc_names, show_similarity=has_query),
+        "other_possible": _serialize_ranked(other, is_admin, loc_names, show_similarity=has_query),
         "next_question": next_q,
         "query_features": merged_features,
         "extracted_keywords": extra_kw,
         "total_candidates": len(ranked),
         "can_back": False,
+        "answered_steps": [],
+        "ai_assist_pending": bool((query_text or "").strip()),
     }
 
 
@@ -269,6 +289,9 @@ def answer_narrowing(
     history = list(sess.history_json or [])
     history.append(
         {
+            "attribute": body.attribute,
+            "question": offered["question"],
+            "answer": body.answer,
             "scores_json": dict(sess.scores_json or {}),
             "asked_attrs": list(sess.asked_attrs or []),
         }
@@ -304,6 +327,8 @@ def answer_narrowing(
         "query_features": _query_features(sess.query_text)[0],
         "total_candidates": len(primary) + len(other),
         "can_back": len(history) > 0,
+        "answered_steps": _answered_steps(history),
+        "ai_assist_pending": False,
     }
 
 
@@ -343,4 +368,58 @@ def back_narrowing(
         "query_features": _query_features(sess.query_text)[0],
         "total_candidates": len(primary) + len(other),
         "can_back": len(history) > 0,
+        "answered_steps": _answered_steps(history),
+        "ai_assist_pending": False,
+    }
+
+
+@router.post("/{session_id}/ai-assist")
+def ai_assist_search(
+    session_id: str,
+    user: Annotated[User, Depends(current_user)],
+    db: Annotated[Session, Depends(get_session)],
+):
+    sess = db.get(SearchSession, session_id)
+    if sess is None or (sess.user_id != user.id and user.role != "admin"):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到搜尋工作階段")
+
+    items_by_id = _load_session_items(db, sess.scores_json or {})
+    primary, _ = partition_candidates(sess.scores_json or {}, items_by_id)
+    loc_names = load_location_names(db)
+    summary = [
+        {
+            "id": it.id,
+            "category": it.category,
+            "subcategory": it.subcategory,
+            "colors": it.colors,
+            "material": it.material,
+            "brand_text": None if it.is_sensitive else it.brand_text,
+            "tags": (it.tags or [])[:4],
+            "location": loc_names.get(it.location_id, "") if it.location_id is not None else "",
+        }
+        for it, _ in primary[:10]
+    ]
+    expansion = expand_search_query(sess.query_text or "", summary, db=db)
+
+    entropy_q = _next_question(primary, sess.asked_attrs or [], loc_names, sess.query_text)
+    ai_question = None
+    if (
+        entropy_q is None
+        and expansion.get("followup_question")
+        and len(expansion.get("followup_options") or []) >= 2
+    ):
+        ai_question = {
+            "attribute": "ai_keyword",
+            "question": expansion["followup_question"],
+            "options": [*expansion["followup_options"], "不確定"],
+            "remaining_count": len(primary),
+        }
+
+    return {
+        "session_id": sess.id,
+        "provider_badge": expansion.get("provider_badge", ""),
+        "intent_hint": expansion.get("intent_hint", ""),
+        "suggested_categories": expansion.get("suggested_categories", []),
+        "suggested_keywords": expansion.get("suggested_keywords", []),
+        "ai_question": ai_question,
     }

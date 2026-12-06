@@ -3,25 +3,34 @@ package tw.lostfound.shiguang.worker
 import android.app.Notification
 import android.content.Context
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.exifinterface.media.ExifInterface
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
-import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import tw.lostfound.shiguang.R
 import tw.lostfound.shiguang.core.network.ApiService
 import tw.lostfound.shiguang.core.network.dto.SubmitItemRequest
 import tw.lostfound.shiguang.ui.scan.LocalCapturedFrame
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 @HiltWorker
 class FrameUploadWorker @AssistedInject constructor(
@@ -96,44 +105,51 @@ class FrameUploadWorker @AssistedInject constructor(
                 }
             }
 
-            frames.forEachIndexed { idx, frame ->
-                val f = File(frame.filePath)
-                if (f.isFile) {
-                    setForeground(buildForegroundInfo("上傳中 (${idx + 1}/${frames.size})"))
-                    val filePart = MultipartBody.Part.createFormData(
-                        "file",
-                        f.name,
-                        f.asRequestBody("image/jpeg".toMediaType()),
-                    )
-                    val poseMap = buildMap<String, Any?> {
-                        put("az", frame.azimuthDeg)
-                        put("el", frame.elevationDeg)
-                        if (frame.arPosition != null && frame.arPosition.size == 3) {
-                            put("position", frame.arPosition)
-                        }
-                    }
-                    val poseJson = json.encodeToString(
-                        kotlinx.serialization.json.JsonObject(
-                            poseMap.mapValues { (_, v) ->
-                                when (v) {
-                                    is Float -> kotlinx.serialization.json.JsonPrimitive(v)
-                                    is List<*> -> kotlinx.serialization.json.JsonArray(
-                                        v.filterIsInstance<Float>().map { kotlinx.serialization.json.JsonPrimitive(it) }
-                                    )
-                                    else -> kotlinx.serialization.json.JsonNull
-                                }
-                            }
+            setForeground(buildForegroundInfo("平行加速上傳 ${frames.size} 張照片..."))
+            val uploaded = AtomicInteger(0)
+            coroutineScope {
+                frames.map { frame ->
+                    async(Dispatchers.IO) {
+                        val f = File(frame.filePath)
+                        if (!f.isFile) return@async
+                        val payloadBytes = compressFrameForUpload(f)
+                        val filePart = MultipartBody.Part.createFormData(
+                            "file",
+                            f.name,
+                            payloadBytes.toRequestBody("image/jpeg".toMediaType()),
                         )
-                    ).toRequestBody("application/json".toMediaType())
+                        val poseMap = buildMap<String, Any?> {
+                            put("az", frame.azimuthDeg)
+                            put("el", frame.elevationDeg)
+                            if (frame.arPosition != null && frame.arPosition.size == 3) {
+                                put("position", frame.arPosition)
+                            }
+                        }
+                        val poseJson = json.encodeToString(
+                            kotlinx.serialization.json.JsonObject(
+                                poseMap.mapValues { (_, v) ->
+                                    when (v) {
+                                        is Float -> kotlinx.serialization.json.JsonPrimitive(v)
+                                        is List<*> -> kotlinx.serialization.json.JsonArray(
+                                            v.filterIsInstance<Float>().map { kotlinx.serialization.json.JsonPrimitive(it) }
+                                        )
+                                        else -> kotlinx.serialization.json.JsonNull
+                                    }
+                                }
+                            )
+                        ).toRequestBody("application/json".toMediaType())
 
-                    api.uploadFrame(
-                        itemId = resolvedItemId,
-                        idx = frame.idx,
-                        session = frame.session,
-                        file = filePart,
-                        pose = poseJson,
-                    )
-                }
+                        api.uploadFrame(
+                            itemId = resolvedItemId,
+                            idx = frame.idx,
+                            session = frame.session,
+                            file = filePart,
+                            pose = poseJson,
+                        )
+                        val done = uploaded.incrementAndGet()
+                        setForeground(buildForegroundInfo("上傳中 ($done/${frames.size})"))
+                    }
+                }.awaitAll()
             }
 
             setForeground(buildForegroundInfo("送出照片去背與特徵辨識..."))
@@ -163,6 +179,52 @@ class FrameUploadWorker @AssistedInject constructor(
                 )
             }
         }
+    }
+
+    private fun compressFrameForUpload(file: File, maxDim: Int = 1600, quality: Int = 84): ByteArray {
+        if (file.length() <= 350L * 1024L) return file.readBytes()
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val srcW = bounds.outWidth
+            val srcH = bounds.outHeight
+            if (srcW <= 0 || srcH <= 0) return file.readBytes()
+            var sample = 1
+            while (maxOf(srcW / sample, srcH / sample) > maxDim * 2) sample *= 2
+            val decoded = BitmapFactory.decodeFile(
+                file.absolutePath,
+                BitmapFactory.Options().apply { inSampleSize = sample }
+            ) ?: return file.readBytes()
+            val orient = runCatching {
+                ExifInterface(file.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            val rotDeg = when (orient) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+            val longest = maxOf(decoded.width, decoded.height)
+            val scale = if (longest > maxDim) maxDim.toFloat() / longest else 1f
+            val finalBmp = if (rotDeg != 0f || scale < 1f) {
+                val m = Matrix().apply {
+                    if (scale < 1f) postScale(scale, scale)
+                    if (rotDeg != 0f) postRotate(rotDeg)
+                }
+                Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true).also {
+                    if (it !== decoded) decoded.recycle()
+                }
+            } else {
+                decoded
+            }
+            val bos = ByteArrayOutputStream()
+            finalBmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+            finalBmp.recycle()
+            bos.toByteArray()
+        }.getOrElse { file.readBytes() }
     }
 
     private fun failureResult(message: String): Result =

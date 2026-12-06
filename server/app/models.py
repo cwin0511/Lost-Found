@@ -167,3 +167,9 @@ class LoginAttempt(SQLModel, table=True):
     ip: str = Field(index=True)
     success: bool
     created_at: datetime = Field(default_factory=utcnow, index=True)
+
+
+class SystemSetting(SQLModel, table=True):
+    key: str = Field(primary_key=True)
+    value: str = Field(default="")
+    updated_at: datetime = Field(default_factory=utcnow)

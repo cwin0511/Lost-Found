@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session
@@ -19,7 +20,15 @@ from app.ws import hub
 
 
 def get_client_ip(request: Request) -> str:
-    return request.client.host if request.client else ""
+    host = request.client.host if request.client else ""
+    if host in ("127.0.0.1", "::1"):
+        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if xff:
+            return xff
+    return host
 
 
 _ip_in_cidrs = ip_in_cidrs
@@ -74,11 +83,12 @@ async def lifespan(_: FastAPI):
 
 def create_app() -> FastAPI:
     app = FastAPI(title="拾光 Lost&Found API", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(GZipMiddleware, minimum_size=512)
 
     @app.middleware("http")
     async def admin_ip_and_security_headers(request: Request, call_next):
         path = request.url.path
-        if path.startswith("/admin") or path.startswith("/pair") or path.startswith("/download"):
+        if path.startswith("/admin") or path.startswith("/pair"):
             settings = get_settings()
             client_ip = get_client_ip(request)
             if not _ip_in_cidrs(client_ip, settings.admin_cidrs):

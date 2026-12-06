@@ -249,32 +249,48 @@ def rank_items_hybrid(
             except Exception:
                 pass
 
-    # 3. Structured attribute cues score
+    # 3. Structured attribute cues score & query-coverage ratio
     cues = parse_query_cues(query_text)
     if query_image_colors:
         for col in query_image_colors:
             if col not in cues["colors"]:
                 cues["colors"].append(col)
 
+    expected_cue_w = (
+        (3.5 if cues["subcategories"] else 0.0)
+        + (2.0 if cues["categories"] else 0.0)
+        + 2.2 * len(cues["colors"])
+        + (1.6 if cues["materials"] else 0.0)
+        + 1.8 * len(cues["terms"])
+    )
+
     attr_scores: dict[str, float] = {iid: 0.0 for iid in cand_ids}
+    cue_match_scores: dict[str, float] = {iid: 0.0 for iid in cand_ids}
     q_lower = (query_text or "").lower()
     for it in candidates:
         s = 0.0
+        cue_hit = 0.0
         if it.subcategory and it.subcategory in cues["subcategories"]:
             s += 3.5
+            cue_hit += 3.5
         if it.category and it.category in cues["categories"]:
             s += 2.0
+            cue_hit += 2.0
         for col in cues["colors"]:
             if col in (it.colors or []):
                 s += 2.2
+                cue_hit += 2.2
         if it.material and it.material in cues["materials"]:
             s += 1.6
+            cue_hit += 1.6
         if not it.is_sensitive:
             if it.brand_text and it.brand_text.lower() in q_lower:
                 s += 3.0
+                cue_hit += 1.8
             for t in cues["terms"]:
                 if (it.brand_text and t in it.brand_text.lower()) or any(t in tg.lower() for tg in (it.tags or [])):
                     s += 1.8
+                    cue_hit += 1.8
             if it.caption:
                 for ch in re.findall(r"[\u4e00-\u9fff]{2}", query_text or ""):
                     if ch in it.caption:
@@ -283,12 +299,13 @@ def rank_items_hybrid(
             if tg and tg in (query_text or ""):
                 s += 1.2
         attr_scores[it.id] = s
+        cue_match_scores[it.id] = min(1.0, cue_hit / expected_cue_w) if expected_cue_w > 0 else min(1.0, s / 2.4)
 
-    # No query text and no image -> newest first
+    # No query text and no image -> newest first (neutral internal weight; API omits % badge)
     if q_vec is None and not (query_text and query_text.strip()):
         return [(it, 0.75) for it in candidates]
 
-    # Combine via RRF (k=60) + slight raw semantic tie-break so ordering stays razor-sharp
+    # Combine via RRF for ranking order, and compute calibrated query-grounded similarity %
     k_rrf = 30.0
     clip_order = sorted(cand_ids, key=lambda x: clip_scores[x], reverse=True)
     fts_order = [iid for iid in sorted(cand_ids, key=lambda x: fts_scores[x], reverse=True) if fts_scores[iid] > 0.0]
@@ -306,14 +323,24 @@ def rank_items_hybrid(
     for rank, iid in enumerate(attr_order, start=1):
         rrf[iid] += w_attr / (k_rrf + rank)
 
-    # Normalize into crisp (0, 1] display confidence
-    max_possible = (w_clip / (k_rrf + 1.0)) + (w_fts / (k_rrf + 1.0) if fts_order else 0.0) + (w_attr / (k_rrf + 1.0) if attr_order else 0.0)
-    max_rrf = max(rrf.values()) if rrf else 1.0
-    denom = max(max_possible, max_rrf, 1e-6)
-
-    ranked_ids = sorted(cand_ids, key=lambda x: (rrf[x], clip_scores[x], attr_scores[x]), reverse=True)
+    ranked_ids = sorted(cand_ids, key=lambda x: (rrf[x], cue_match_scores[x], clip_scores[x], attr_scores[x]), reverse=True)
     out: list[tuple[Item, float]] = []
     for iid in ranked_ids:
-        norm_score = float(np.clip(0.85 * (rrf[iid] / denom) + 0.15 * clip_scores[iid], 0.05, 0.99))
+        raw_clip = clip_scores[iid]
+        if query_image_vec is not None:
+            clip_rel = float(np.clip((raw_clip - 0.35) / 0.55, 0.0, 1.0))
+        else:
+            clip_rel = float(np.clip((raw_clip - 0.14) / 0.24, 0.0, 1.0))
+        fts_rel = min(1.0, fts_scores[iid])
+        attr_rel = cue_match_scores[iid]
+
+        if query_image_vec is not None:
+            sim = 0.65 * clip_rel + 0.20 * attr_rel + 0.15 * fts_rel
+        elif expected_cue_w > 0:
+            sim = 0.50 * attr_rel + 0.25 * fts_rel + 0.25 * clip_rel
+        else:
+            sim = 0.45 * clip_rel + 0.35 * fts_rel + 0.20 * attr_rel
+
+        norm_score = float(np.clip(sim, 0.05, 0.99))
         out.append((cand_map[iid], round(norm_score, 4)))
     return out

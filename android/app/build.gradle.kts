@@ -1,3 +1,6 @@
+import java.io.File
+import java.security.MessageDigest
+import java.security.cert.CertificateFactory
 import java.util.Properties
 
 plugins {
@@ -24,8 +27,22 @@ android {
         applicationId = "tw.lostfound.shiguang"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.4.0"
+        versionCode = 13
+        versionName = "1.7.0"
+
+        val defaultCertFile = File("C:/lostfound-data/certs/server.crt")
+        val defaultCertSha256 = if (defaultCertFile.isFile) {
+            defaultCertFile.inputStream().use { input ->
+                val cert = CertificateFactory.getInstance("X.509").generateCertificate(input)
+                MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+                    .joinToString("") { "%02x".format(it) }
+            }
+        } else {
+            ""
+        }
+        buildConfigField("String", "DEFAULT_LAN_URL", "\"https://192.168.31.39:8443\"")
+        buildConfigField("String", "DEFAULT_WAN_URL", "\"https://maternity-amiss-country.ngrok-free.dev\"")
+        buildConfigField("String", "DEFAULT_CERT_SHA256", "\"$defaultCertSha256\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -35,6 +35,13 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.exifinterface.media.ExifInterface
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -60,6 +67,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
@@ -1501,7 +1509,7 @@ fun ProcessingAndRetakeScreen(
         }
     }
 
-    Scaffold(topBar = { TopAppBar(title = { Text("照片處理進度") }) }) { pad ->
+    Scaffold(topBar = { TopAppBar(title = { Text("正在處理") }) }) { pad ->
         Column(
             modifier = Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -1549,25 +1557,34 @@ fun ProcessingAndRetakeScreen(
             }
             if (resolvedItemId.isBlank()) {
                 if (uploadError == null) {
+                    ProcessingOrbitalCard(
+                        title = "正在處理",
+                        subtitle = "正在平行壓縮並上傳照片至伺服器…",
+                        progressPercent = null,
+                    )
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Text("正在透過 HTTPS 分段續傳照片至電腦伺服器...")
                 } else {
                     Text("上傳未完成，可重試或返回主頁。")
                 }
             } else {
                 val st = statusResp
                 val progress = (st?.job?.progress ?: 5) / 100f
+                val isStillProcessing = st == null || st.item_status == "processing"
+                if (isStillProcessing) {
+                    val processingMessage = when (st?.job?.step) {
+                        "queued" -> "正在等待背景 AI 引擎接手分析…"
+                        "photo_processing" -> "正在去背、偵測文字並辨識物品特徵…"
+                        else -> "正在處理照片並建立搜尋索引…"
+                    }
+                    ProcessingOrbitalCard(
+                        title = "正在處理",
+                        subtitle = processingMessage,
+                        progressPercent = (progress * 100).toInt(),
+                    )
+                }
                 LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
                 Text("物品編號：$resolvedItemId")
                 Text("目前狀態：${st?.item_status ?: "processing"}（步驟：${st?.job?.step ?: "queued"} ${(progress * 100).toInt()}%）")
-                if (st?.item_status == "processing") {
-                    val processingMessage = when (st.job?.step) {
-                        "queued" -> "照片正在等待背景處理程序接手。"
-                        "photo_processing" -> "正在去除背景並辨識物品外觀特徵。"
-                        else -> "正在處理照片並建立搜尋索引。"
-                    }
-                    Text(processingMessage, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
                 if (st?.preview_ready == true) {
                     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                         Column(
@@ -1799,3 +1816,99 @@ private fun ImageProxy.writeJpeg(out: File, quality: Int = 92): Boolean {
         true
     }.getOrDefault(false)
 }
+
+@Composable
+private fun ProcessingOrbitalCard(
+    title: String,
+    subtitle: String,
+    progressPercent: Int?,
+) {
+    val infinite = rememberInfiniteTransition(label = "processingOrbital")
+    val angle by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1350, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "orbitalRotation",
+    )
+    val pulse by infinite.animateFloat(
+        initialValue = 0.86f,
+        targetValue = 1.12f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1050, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "orbitalPulse",
+    )
+    val dotPhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 3.99f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "dotPhase",
+    )
+    val dots = ".".repeat(dotPhase.toInt().coerceIn(0, 3))
+    val primary = MaterialTheme.colorScheme.primary
+
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp, horizontal = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(modifier = Modifier.size(92.dp), contentAlignment = Alignment.Center) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val baseR = size.minDimension * 0.36f
+                    drawCircle(
+                        color = primary.copy(alpha = 0.14f),
+                        radius = baseR * pulse,
+                    )
+                    val arcSize = androidx.compose.ui.geometry.Size(baseR * 2f, baseR * 2f)
+                    val topLeft = androidx.compose.ui.geometry.Offset(
+                        (size.width - arcSize.width) / 2f,
+                        (size.height - arcSize.height) / 2f,
+                    )
+                    drawArc(
+                        color = primary,
+                        startAngle = angle,
+                        sweepAngle = 115f,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round),
+                    )
+                    drawArc(
+                        color = primary.copy(alpha = 0.45f),
+                        startAngle = angle + 180f,
+                        sweepAngle = 75f,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round),
+                    )
+                }
+                Text(
+                    text = if (progressPercent != null) "$progressPercent%" else "AI",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = primary,
+                )
+            }
+            Text(
+                text = "$title$dots",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+

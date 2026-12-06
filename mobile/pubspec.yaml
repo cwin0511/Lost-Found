@@ -1,0 +1,27 @@
+name: shiguang_mobile
+description: "拾光 Lost&Found Android / iOS 跨平台失物招領 App"
+publish_to: 'none'
+version: 1.8.0+14
+
+environment:
+  sdk: ^3.5.4
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  dio: ^5.7.0
+  shared_preferences: ^2.3.2
+  connectivity_plus: ^6.0.5
+  image_picker: ^1.1.2
+  cached_network_image: ^3.4.1
+  crypto: ^3.0.5
+  mobile_scanner: ^5.2.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true

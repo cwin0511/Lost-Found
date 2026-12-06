@@ -3,34 +3,66 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>下載 拾光 Lost&amp;Found Android App</title>
+  <title>下載 拾光 Lost&amp;Found App（Android / iOS）</title>
   <style>
-    body { font-family:"Microsoft JhengHei",system-ui,sans-serif; background:#f8fafc; color:#0f172a; margin:0; padding:24px; }
-    .box { max-width:520px; margin:24px auto; background:#fff; padding:26px; border-radius:16px; box-shadow:0 4px 20px rgba(15,23,42,.08); }
-    .btn { display:block; text-align:center; background:#0f766e; color:#fff; padding:14px; border-radius:10px; text-decoration:none; font-weight:700; margin:16px 0; }
+    body { font-family:"Microsoft JhengHei",system-ui,sans-serif; background:#f8fafc; color:#0f172a; margin:0; padding:20px; }
+    .box { max-width:560px; margin:20px auto; background:#fff; padding:26px; border-radius:16px; box-shadow:0 4px 20px rgba(15,23,42,.08); }
+    .ver { color:#475569; margin:4px 0 18px; }
+    .platform-grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:16px 0; }
+    @media (max-width:520px) { .platform-grid { grid-template-columns:1fr; } }
+    .card { border:1px solid #e2e8f0; border-radius:14px; padding:16px; background:#f8fafc; }
+    .card h2 { margin:0 0 6px; font-size:18px; color:#0f172a; }
+    .meta { font-size:13px; color:#64748b; margin:0 0 12px; }
+    .btn { display:block; text-align:center; background:#0f766e; color:#fff; padding:12px; border-radius:10px; text-decoration:none; font-weight:700; margin-top:8px; }
+    .btn-ios { background:#0f172a; }
+    .btn-outline { background:#fff; color:#0f172a; border:1px solid #cbd5e1; }
+    .muted { font-size:13px; color:#b45309; background:#fef3c7; padding:10px 12px; border-radius:10px; margin:8px 0 0; }
   </style>
 </head>
 <body>
   <div class="box">
-    <h1 style="margin-top:0;color:#0f766e;">拾光 Lost&amp;Found Android App</h1>
-    {% if has_apk %}
-      <p>版本：<strong>v{{ info.get('version_name','1.0.0') }}</strong>（{{ apk_mb }} MB）</p>
-      <p>{{ info.get('notes','') }}</p>
-      <a class="btn" href="/download/apk">立即下載 APK 安裝檔</a>
-      {% if dl_qr_b64 is defined %}
-      <div style="text-align:center;margin:14px 0;">
-        <img src="data:image/png;base64,{{ dl_qr_b64 }}" alt="APK Download QR" style="width:180px;height:180px;border:1px solid #e2e8f0;border-radius:10px;" /><br>
-        <small style="color:#64748b;">{{ dl_url }}</small>
+    <h1 style="margin:0;color:#0f766e;">拾光 Lost&amp;Found App</h1>
+    <p class="ver">版本：<strong>v{{ info.get('version_name','1.8.0') }}</strong> · 支援 Android 與 iOS</p>
+    {% if info.get('notes') %}<p>{{ info.get('notes','') }}</p>{% endif %}
+
+    <div class="platform-grid">
+      <div class="card">
+        <h2>Android (.apk)</h2>
+        {% if has_apk %}
+          <p class="meta">檔案大小：{{ apk_mb }} MB</p>
+          <a class="btn" href="/download/apk">下載 Android APK</a>
+        {% else %}
+          <p class="muted">尚未發佈 APK 檔案。</p>
+        {% endif %}
       </div>
-      {% endif %}
-    {% else %}
-      <p style="color:#dc2626;">尚未發佈 APK，請管理員先至後台「APK 發佈」頁面或執行建置腳本。</p>
+
+      <div class="card">
+        <h2>iOS (.ipa)</h2>
+        {% if has_ipa %}
+          <p class="meta">檔案大小：{{ ipa_mb }} MB</p>
+          {% if ios_ota_url %}
+            <a class="btn btn-ios" href="{{ ios_ota_url }}">iPhone 一鍵 OTA 安裝</a>
+            <a class="btn btn-outline" href="/download/ipa">下載 IPA 檔案</a>
+          {% else %}
+            <a class="btn btn-ios" href="/download/ipa">下載 iOS IPA</a>
+          {% endif %}
+        {% else %}
+          <p class="muted">尚未上傳 IPA。請從 GitHub Actions（macOS）下載 <code>lostfound-release.ipa</code> 並放入伺服器 <code>apk/</code> 目錄。</p>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if dl_qr_b64 is defined %}
+    <div style="text-align:center;margin:16px 0;">
+      <img src="data:image/png;base64,{{ dl_qr_b64 }}" alt="Download QR" style="width:170px;height:170px;border:1px solid #e2e8f0;border-radius:10px;" />
+    </div>
     {% endif %}
-    <h3>OnePlus / ColorOS 16 安裝與推播提示</h3>
+
+    <h3>安裝與推播提示</h3>
     <ol>
-      <li>下載後允許瀏覽器「安裝未知應用程式」完成安裝。</li>
-      <li>首次開啟 App 時請掃描 <a href="/pair">/pair</a> 的配對 QR Code。</li>
-      <li>於「設定 → 電池」允許本 App 背景執行與自啟動，確保即時收到失物比對推播。</li>
+      <li><strong>Android</strong>：下載 APK 後允許瀏覽器「安裝未知應用程式」完成安裝。</li>
+      <li><strong>iOS</strong>：若為已簽名 Ad-Hoc / Enterprise IPA，可用 Safari 點擊「一鍵 OTA 安裝」後至「設定 → 一般 → VPN 與裝置管理」信任開發者；若為未簽名 IPA，可下載後透過 Sideloadly / AltStore 安裝。</li>
+      <li>首次開啟 App 時請掃描 <a href="/pair">/pair</a> 的配對 QR Code（內外網自動切換）。</li>
     </ol>
   </div>
 </body>

@@ -2,6 +2,7 @@ from datetime import datetime
 import hashlib
 from io import BytesIO
 import json
+import shutil
 from typing import Annotated, Any
 
 from fastapi import (
@@ -16,11 +17,12 @@ from fastapi import (
 )
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
+from sqlalchemy import text
 from sqlmodel import Session, select
 
 from app.config import get_settings
 from app.db import get_session
-from app.models import Item, ItemFrame, Job, User, utcnow
+from app.models import AuditLog, Claim, Item, ItemEmbedding, ItemFrame, Job, User, utcnow
 from app.security import current_user, require_admin
 
 router = APIRouter(prefix="/api/items", tags=["items"])
@@ -393,3 +395,31 @@ def publish_item_photo_mode(
     db.commit()
     db.refresh(job)
     return {"item_id": item.id, "job_id": job.id, "status": item.status}
+
+
+def delete_item_permanently(db: Session, item_id: str) -> bool:
+    item = db.get(Item, item_id)
+    if item is None:
+        return False
+    for model_cls in (ItemFrame, Job, Claim, ItemEmbedding):
+        for row in db.exec(select(model_cls).where(model_cls.item_id == item_id)).all():
+            db.delete(row)
+    db.execute(text("DELETE FROM item_fts WHERE item_id = :iid"), {"iid": item_id})
+    db.execute(text("DELETE FROM item_fts_trigram WHERE item_id = :iid"), {"iid": item_id})
+    db.delete(item)
+    db.commit()
+    shutil.rmtree(get_settings().items_dir / item_id, ignore_errors=True)
+    return True
+
+
+@router.delete("/{item_id}")
+def delete_item_api(
+    item_id: str,
+    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_session)],
+):
+    if not delete_item_permanently(db, item_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到物品")
+    db.add(AuditLog(user_id=admin.id, action="api_delete_item", target=item_id))
+    db.commit()
+    return {"deleted": True, "item_id": item_id}

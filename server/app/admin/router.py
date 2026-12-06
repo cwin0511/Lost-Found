@@ -16,10 +16,12 @@ from fastapi.templating import Jinja2Templates
 import jwt
 from sqlmodel import Session, select
 
-from app.apk_http import get_apk_download_url, load_apk_meta, make_qr_base64
+from app.ai_provider import get_ai_config, inspect_ollama_runtime, mask_secret, save_ai_config, test_provider
+from app.api.items import delete_item_permanently
+from app.apk_http import get_apk_download_url, load_apk_meta, load_mobile_packages_meta, make_qr_base64
 from app.config import get_settings
 from app.db import get_session
-from app.models import AuditLog, Claim, Item, Location, LostReport, User, utcnow
+from app.models import AuditLog, Claim, Item, Job, Location, LostReport, User, utcnow
 from app.security import hash_password, verify_password
 from app.ws import create_and_push_notification
 
@@ -80,8 +82,8 @@ def _verify_csrf(request: Request, user: User, csrf_token: str) -> None:
 
 
 @router.get("/admin/login", response_class=HTMLResponse)
-def admin_login_page(request: Request, error: str = ""):
-    return templates.TemplateResponse(request, "admin/login.html", {"error": error})
+def admin_login_page(request: Request, error: str = "", next: str = ""):
+    return templates.TemplateResponse(request, "admin/login.html", {"error": error, "next_url": next})
 
 
 @router.post("/admin/login")
@@ -90,17 +92,19 @@ def admin_login_submit(
     db: Annotated[Session, Depends(get_session)],
     username: str = Form(...),
     password: str = Form(...),
+    next_url: str = Form(""),
 ):
     u = db.exec(select(User).where(User.username == username.strip())).first()
     if u is None or not u.is_active or u.role != "admin" or not verify_password(password, u.password_hash):
         return templates.TemplateResponse(
             request,
             "admin/login.html",
-            {"error": "帳號密碼錯誤，或此帳號不具備管理員權限"},
+            {"error": "帳號密碼錯誤，或此帳號不具備管理員權限", "next_url": next_url},
             status_code=401,
         )
     tok = _create_admin_cookie(u)
-    resp = RedirectResponse(url="/admin", status_code=status.HTTP_303_SEE_OTHER)
+    dest = next_url if (next_url.startswith("/") and not next_url.startswith("//")) else "/admin"
+    resp = RedirectResponse(url=dest, status_code=status.HTTP_303_SEE_OTHER)
     resp.set_cookie(
         key=COOKIE_NAME,
         value=tok,
@@ -203,6 +207,11 @@ def admin_item_detail(
     item_dir = settings.items_dir / item.id
     has_glb = (item_dir / "model_full.glb").is_file()
     has_compare = (item_dir / "holdout_compare.jpg").is_file()
+    photos = sorted(p.name for p in item_dir.glob("photo_00*.png")) if item_dir.is_dir() else []
+    if not photos and (item_dir / "photo.png").is_file():
+        photos = ["photo.png"]
+    elif not photos and (item_dir / "thumb.jpg").is_file():
+        photos = ["thumb.jpg"]
     loc = db.get(Location, item.location_id) if item.location_id else None
     return templates.TemplateResponse(
         request,
@@ -213,6 +222,7 @@ def admin_item_detail(
             "loc_name": loc.name if loc else "未指定",
             "has_glb": has_glb,
             "has_compare": has_compare,
+            "photos": photos,
             "csrf": _make_csrf(get_settings().JWT_SECRET, admin.username),
         },
     )
@@ -226,19 +236,31 @@ def admin_item_file(
     db: Annotated[Session, Depends(get_session)],
 ):
     _require_web_admin(request, db)
-    if fname not in {"model_full.glb", "spin.webp", "photo_spin.webp", "thumb.jpg", "holdout_compare.jpg"}:
+    is_numbered_photo = len(fname) == 13 and fname.startswith("photo_") and fname.endswith(".png") and fname[6:9].isdigit()
+    allowed = {"model_full.glb", "spin.webp", "photo_spin.webp", "thumb.jpg", "photo.png", "holdout_compare.jpg"}
+    if fname not in allowed and not is_numbered_photo:
         raise HTTPException(status_code=404, detail="不支援的檔案")
     base = get_settings().items_dir.resolve()
     target = (base / item_id / fname).resolve()
-    if not target.is_relative_to(base) or not target.is_file():
+    if not target.is_relative_to(base):
+        raise HTTPException(status_code=404, detail="檔案不存在")
+    if not target.is_file() and fname in {"thumb.jpg", "photo.png"}:
+        for fallback_name in ("photo.png", "photo_000.png", "thumb.jpg"):
+            cand = (base / item_id / fallback_name).resolve()
+            if cand.is_relative_to(base) and cand.is_file():
+                target = cand
+                fname = fallback_name
+                break
+    if not target.is_file():
         raise HTTPException(status_code=404, detail="檔案不存在")
     media = {
         "model_full.glb": "model/gltf-binary",
         "spin.webp": "image/webp",
         "photo_spin.webp": "image/webp",
         "thumb.jpg": "image/jpeg",
+        "photo.png": "image/png",
         "holdout_compare.jpg": "image/jpeg",
-    }[fname]
+    }.get(fname, "image/png")
     return FileResponse(target, media_type=media)
 
 
@@ -531,17 +553,23 @@ def admin_export_items_csv(request: Request, db: Annotated[Session, Depends(get_
 
 @router.get("/download", response_class=HTMLResponse)
 def mobile_download_page(request: Request):
-    has_apk, apk_mb, info = load_apk_meta()
+    pkg = load_mobile_packages_meta()
     dl_url = get_apk_download_url(request)
+    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    ios_ota_url = ""
+    if pkg["has_ipa"] and scheme == "https" and host:
+        from urllib.parse import quote
+        manifest_url = f"https://{host}/download/ios/manifest.plist"
+        ios_ota_url = f"itms-services://?action=download-manifest&url={quote(manifest_url, safe='')}"
     return templates.TemplateResponse(
         request,
         "admin/download.html",
         {
-            "has_apk": has_apk,
-            "apk_mb": apk_mb,
-            "info": info,
+            **pkg,
             "dl_url": dl_url,
             "dl_qr_b64": make_qr_base64(dl_url),
+            "ios_ota_url": ios_ota_url,
         },
     )
 
@@ -557,3 +585,258 @@ def download_apk_file():
         media_type="application/vnd.android.package-archive",
         filename="shiguang-lostfound.apk",
     )
+
+
+@router.get("/download/ipa")
+def download_ipa_file():
+    settings = get_settings()
+    ipa_file = settings.DATA_DIR / "apk" / "lostfound-release.ipa"
+    if not ipa_file.is_file():
+        raise HTTPException(status_code=404, detail="尚未發佈 IPA 檔案")
+    return FileResponse(
+        ipa_file,
+        media_type="application/octet-stream",
+        filename="shiguang-lostfound.ipa",
+    )
+
+
+@router.get("/download/ios/manifest.plist")
+def download_ios_manifest(request: Request):
+    pkg = load_mobile_packages_meta()
+    if not pkg["has_ipa"]:
+        raise HTTPException(status_code=404, detail="尚未發佈 IPA 檔案")
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    ipa_url = f"https://{host}/download/ipa"
+    ver = str(pkg["info"].get("version_name", "1.8.0"))
+    plist_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>items</key>
+  <array>
+    <dict>
+      <key>assets</key>
+      <array>
+        <dict>
+          <key>kind</key>
+          <string>software-package</string>
+          <key>url</key>
+          <string>{ipa_url}</string>
+        </dict>
+      </array>
+      <key>metadata</key>
+      <dict>
+        <key>bundle-identifier</key>
+        <string>tw.lostfound.shiguang</string>
+        <key>bundle-version</key>
+        <string>{ver}</string>
+        <key>kind</key>
+        <string>software</string>
+        <key>title</key>
+        <string>拾光 Lost&amp;Found</string>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>
+"""
+    return Response(content=plist_xml, media_type="application/xml")
+
+
+_AI_MODE_LABELS = {
+    "auto_ollama_first": "自動備援：Ollama 優先",
+    "auto_gemini_first": "自動備援：Gemini 優先",
+    "ollama_only": "純本機 Ollama",
+    "gemini_only": "純雲端 Gemini",
+    "local_clip_only": "純離線 CLIP + 詞庫",
+}
+_AI_MODE_DESCS = {
+    "auto_ollama_first": "優先使用本機 Ollama，失敗或逾時自動切換 Gemini，最後退回 CLIP。",
+    "auto_gemini_first": "優先使用雲端 Gemini 極速推論，無金鑰或斷網時退回本機 Ollama。",
+    "ollama_only": "資料完全不出內網，強制由本機 Ollama GPU 執行。",
+    "gemini_only": "所有智慧聯想與視覺建檔皆使用 Google Gemini API。",
+    "local_clip_only": "不呼叫生成式 LLM，純靠 DirectML Chinese-CLIP 與詞庫。",
+}
+
+
+@router.get("/admin/ai", response_class=HTMLResponse)
+def admin_ai_page(request: Request, db: Annotated[Session, Depends(get_session)], flash: str = ""):
+    admin = _get_admin_user_from_cookie(request, db)
+    if admin is None:
+        return RedirectResponse(url="/admin/login", status_code=status.HTTP_303_SEE_OTHER)
+
+    cfg = get_ai_config(db)
+    ollama_info = inspect_ollama_runtime(cfg["ollama_base_url"])
+    return templates.TemplateResponse(
+        request,
+        "admin/ai_settings.html",
+        {
+            "admin": admin,
+            "cfg": cfg,
+            "gemini_masked": mask_secret(cfg.get("gemini_api_key")),
+            "ollama_info": ollama_info,
+            "mode_labels": _AI_MODE_LABELS,
+            "mode_descs": _AI_MODE_DESCS,
+            "flash": flash,
+            "csrf": _make_csrf(get_settings().JWT_SECRET, admin.username),
+        },
+    )
+
+
+@router.post("/admin/ai/save")
+def admin_ai_save(
+    request: Request,
+    db: Annotated[Session, Depends(get_session)],
+    csrf_token: str = Form(...),
+    ai_provider_mode: str = Form("auto_ollama_first"),
+    ollama_base_url: str = Form("http://127.0.0.1:11434"),
+    ollama_vision_model: str = Form("gemma4:12b"),
+    ollama_text_model: str = Form("gemma4:12b"),
+    ollama_keep_alive: str = Form("60m"),
+    ollama_timeout_sec: int = Form(45),
+    gemini_api_key: str = Form(""),
+    clear_gemini_key: str = Form(""),
+    gemini_model: str = Form("gemini-3.5-flash-lite"),
+):
+    admin = _require_web_admin(request, db)
+    _verify_csrf(request, admin, csrf_token)
+
+    updates: dict[str, Any] = {
+        "ai_provider_mode": ai_provider_mode,
+        "ollama_base_url": ollama_base_url,
+        "ollama_vision_model": ollama_vision_model,
+        "ollama_text_model": ollama_text_model,
+        "ollama_keep_alive": ollama_keep_alive,
+        "ollama_timeout_sec": ollama_timeout_sec,
+        "gemini_model": gemini_model,
+    }
+    if clear_gemini_key == "1":
+        updates["gemini_api_key"] = ""
+    elif gemini_api_key.strip():
+        updates["gemini_api_key"] = gemini_api_key.strip()
+
+    save_ai_config(db, updates)
+    db.add(
+        AuditLog(
+            user_id=admin.id,
+            action="admin_update_ai_settings",
+            target=ai_provider_mode,
+            ip=request.client.host if request.client else None,
+        )
+    )
+    db.commit()
+    return RedirectResponse(url="/admin/ai?flash=AI+%E8%A8%AD%E5%AE%9A%E5%B7%B2%E5%84%B2%E5%AD%98%E4%B8%A6%E5%8D%B3%E6%99%82%E7%94%9F%E6%95%88", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/admin/ai/ollama-models", response_class=HTMLResponse)
+def admin_ai_scan_ollama(
+    request: Request,
+    db: Annotated[Session, Depends(get_session)],
+    csrf_token: str = Form(...),
+    ollama_base_url: str = Form("http://127.0.0.1:11434"),
+):
+    admin = _require_web_admin(request, db)
+    _verify_csrf(request, admin, csrf_token)
+    info = inspect_ollama_runtime(ollama_base_url)
+    if not info["online"]:
+        return HTMLResponse(f'<span style="color:#dc2626;">連線失敗：{info["error"]}</span>')
+    if not info["models"]:
+        return HTMLResponse('<span style="color:#d97706;">已連線 Ollama，但尚未安裝任何模型。</span>')
+    badges = "".join(
+        f'<span class="badge" style="margin-right:4px;">{m["name"]}{" [Vision]" if m["has_vision"] else ""}</span>'
+        for m in info["models"]
+    )
+    return HTMLResponse(f"已掃描 {len(info['models'])} 個模型：{badges}")
+
+
+@router.post("/admin/ai/test", response_class=HTMLResponse)
+def admin_ai_test(
+    request: Request,
+    db: Annotated[Session, Depends(get_session)],
+    csrf_token: str = Form(...),
+    provider: str = Form(...),
+):
+    admin = _require_web_admin(request, db)
+    _verify_csrf(request, admin, csrf_token)
+    res = test_provider(provider, db)
+    if not res["ok"]:
+        return HTMLResponse(f'<div style="color:#dc2626;font-weight:600;">✗ {provider} 測試失敗（{res["latency_ms"]} ms）：{res["error"]}</div>')
+    kws = "、".join((res.get("result") or {}).get("suggested_keywords") or [])
+    return HTMLResponse(
+        f'<div style="color:#16a34a;font-weight:600;">✓ {res["model"]} 回應成功（{res["latency_ms"]} ms）· 關鍵字聯想：{kws}</div>'
+    )
+
+
+@router.post("/admin/ai/reanalyze-items")
+def admin_ai_reanalyze_items(
+    request: Request,
+    db: Annotated[Session, Depends(get_session)],
+    csrf_token: str = Form(...),
+    scope: str = Form("unclassified"),
+):
+    admin = _require_web_admin(request, db)
+    _verify_csrf(request, admin, csrf_token)
+
+    items = db.exec(select(Item).where(Item.status == "available")).all()
+    queued = 0
+    for it in items:
+        src = (it.metrics_json or {}).get("analyzer_source") if isinstance(it.metrics_json, dict) else None
+        if scope == "unclassified" and it.category and it.subcategory and src != "offline:clip":
+            continue
+        db.add(Job(item_id=it.id, type="photo", status="queued", step="queued", progress=0))
+        queued += 1
+    db.add(
+        AuditLog(
+            user_id=admin.id,
+            action="admin_reanalyze_items",
+            target=f"{scope}:{queued}",
+            ip=request.client.host if request.client else None,
+        )
+    )
+    db.commit()
+    return RedirectResponse(url=f"/admin/ai?flash=%E5%B7%B2%E6%8E%92%E5%85%A5+{queued}+%E4%BB%B6%E7%89%A9%E5%93%81%E9%87%8D%E6%96%B0%E5%88%86%E6%9E%90", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/admin/items/{item_id}/delete")
+def admin_delete_item(
+    item_id: str,
+    request: Request,
+    db: Annotated[Session, Depends(get_session)],
+    csrf_token: str = Form(...),
+):
+    admin = _require_web_admin(request, db)
+    _verify_csrf(request, admin, csrf_token)
+    delete_item_permanently(db, item_id)
+    db.add(
+        AuditLog(
+            user_id=admin.id,
+            action="admin_delete_item",
+            target=item_id,
+            ip=request.client.host if request.client else None,
+        )
+    )
+    db.commit()
+    return RedirectResponse(url="/admin/items", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/admin/items/seed-samples")
+def admin_seed_samples(
+    request: Request,
+    db: Annotated[Session, Depends(get_session)],
+    csrf_token: str = Form(...),
+):
+    from app.seed import seed_sample_items
+
+    admin = _require_web_admin(request, db)
+    _verify_csrf(request, admin, csrf_token)
+    count = seed_sample_items(db)
+    db.add(
+        AuditLog(
+            user_id=admin.id,
+            action="admin_seed_samples",
+            target=str(count),
+            ip=request.client.host if request.client else None,
+        )
+    )
+    db.commit()
+    return RedirectResponse(url="/admin/items", status_code=status.HTTP_303_SEE_OTHER)
