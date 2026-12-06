@@ -35,17 +35,25 @@ jobs:
           cache: true
 
       - name: Restore Android Keystore (optional)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p ../android/keystore
-          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > ../android/keystore/release.jks
-          cat <<EOF > ../android/keystore/keystore.properties
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            mkdir -p ../android/keystore
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > ../android/keystore/release.jks
+            cat <<EOF > ../android/keystore/keystore.properties
           storeFile=../keystore/release.jks
-          storePassword=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
-          keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
           EOF
+          else
+            echo "No Android keystore secret configured; using debug release signing."
+          fi
 
       - name: Get dependencies & analyze
         run: |
@@ -84,8 +92,8 @@ jobs:
           flutter pub get
           flutter analyze
 
-      - name: Build Signed iOS IPA (when Apple signing secrets are configured)
-        if: ${{ secrets.IOS_P12_BASE64 != '' && secrets.IOS_PROVISION_PROFILE_BASE64 != '' && secrets.IOS_TEAM_ID != '' }}
+      - name: Build iOS IPA (Signed when Apple secrets exist, otherwise Unsigned)
+        shell: bash
         env:
           IOS_P12_BASE64: ${{ secrets.IOS_P12_BASE64 }}
           IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
@@ -94,27 +102,29 @@ jobs:
           EXPORT_METHOD: ${{ github.event.inputs.ios_export_method || secrets.IOS_EXPORT_METHOD || 'ad-hoc' }}
         run: |
           set -euo pipefail
-          CERT_PATH=$RUNNER_TEMP/build_cert.p12
-          PP_PATH=$RUNNER_TEMP/profile.mobileprovision
-          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
-          KEYCHAIN_PASS=$(openssl rand -hex 16)
+          if [ -n "${IOS_P12_BASE64:-}" ] && [ -n "${IOS_PROVISION_PROFILE_BASE64:-}" ] && [ -n "${IOS_TEAM_ID:-}" ]; then
+            echo "Apple signing secrets detected -> building SIGNED IPA (${EXPORT_METHOD})"
+            CERT_PATH="$RUNNER_TEMP/build_cert.p12"
+            PP_PATH="$RUNNER_TEMP/profile.mobileprovision"
+            KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+            KEYCHAIN_PASS=$(openssl rand -hex 16)
 
-          echo -n "$IOS_P12_BASE64" | base64 --decode -o "$CERT_PATH"
-          echo -n "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode -o "$PP_PATH"
+            echo -n "$IOS_P12_BASE64" | base64 --decode -o "$CERT_PATH"
+            echo -n "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode -o "$PP_PATH"
 
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$IOS_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$IOS_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
 
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "$PP_PATH")")
-          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$(security cms -D -i "$PP_PATH")")
-          cp "$PP_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"$PROFILE_UUID".mobileprovision
+            mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+            PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "$PP_PATH")")
+            PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$(security cms -D -i "$PP_PATH")")
+            cp "$PP_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"$PROFILE_UUID".mobileprovision
 
-          cat <<EOF > ios/ExportOptions.plist
+            cat <<EOF > ios/ExportOptions.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -134,19 +144,16 @@ jobs:
           </plist>
           EOF
 
-          flutter build ipa --release --export-options-plist=ios/ExportOptions.plist
-          IPA_SRC=$(find build/ios/ipa -name "*.ipa" | head -n 1)
-          cp "$IPA_SRC" "$GITHUB_WORKSPACE/lostfound-release.ipa"
-          echo "SIGNED_IPA=true" >> $GITHUB_ENV
-
-      - name: Build Unsigned iOS IPA (fallback for Sideloadly / AltStore / SideStore)
-        if: ${{ env.SIGNED_IPA != 'true' }}
-        run: |
-          set -euo pipefail
-          flutter build ios --release --no-codesign
-          mkdir -p build/ios/ipa_unsigned/Payload
-          cp -R build/ios/iphoneos/Runner.app build/ios/ipa_unsigned/Payload/
-          (cd build/ios/ipa_unsigned && zip -r "$GITHUB_WORKSPACE/lostfound-release.ipa" Payload)
+            flutter build ipa --release --export-options-plist=ios/ExportOptions.plist
+            IPA_SRC=$(find build/ios/ipa -name "*.ipa" | head -n 1)
+            cp "$IPA_SRC" "$GITHUB_WORKSPACE/lostfound-release.ipa"
+          else
+            echo "No Apple signing secrets configured -> building UNSIGNED IPA (for Sideloadly / AltStore / SideStore)"
+            flutter build ios --release --no-codesign
+            mkdir -p build/ios/ipa_unsigned/Payload
+            cp -R build/ios/iphoneos/Runner.app build/ios/ipa_unsigned/Payload/
+            (cd build/ios/ipa_unsigned && zip -r "$GITHUB_WORKSPACE/lostfound-release.ipa" Payload)
+          fi
 
       - name: Upload iOS IPA Artifact
         uses: actions/upload-artifact@v4
