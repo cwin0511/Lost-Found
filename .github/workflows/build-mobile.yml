@@ -1,5 +1,8 @@
 name: Build Shiguang Mobile (Android APK & iOS IPA)
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
     inputs:
@@ -161,3 +164,33 @@ jobs:
           name: shiguang-ios-ipa
           path: lostfound-release.ipa
           retention-days: 30
+
+  publish-release:
+    name: Publish APK & IPA to GitHub Release
+    needs: [build-android, build-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Publish to latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -la dist/shiguang-android-apk dist/shiguang-ios-ipa
+          if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload latest \
+              dist/shiguang-android-apk/lostfound-release.apk \
+              dist/shiguang-ios-ipa/lostfound-release.ipa \
+              --clobber \
+              --repo "${{ github.repository }}"
+          else
+            gh release create latest \
+              dist/shiguang-android-apk/lostfound-release.apk \
+              dist/shiguang-ios-ipa/lostfound-release.ipa \
+              --title "拾光 Lost&Found Latest (Android APK & iOS IPA)" \
+              --notes "Automated cross-platform build for Android (.apk) and iOS (.ipa)." \
+              --repo "${{ github.repository }}"
+          fi
